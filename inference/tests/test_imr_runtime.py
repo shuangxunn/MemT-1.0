@@ -9,6 +9,7 @@ from test_imr_policy import Clock
 
 from memt_sglang.protocol import CapacityError, MemoryRequest
 from memt_sglang.runtime.config import RuntimeConfig
+from memt_sglang.runtime.fairness import SlotWait
 from memt_sglang.runtime.mem_admission import (
     MemAdmission,
     execute_control,
@@ -200,6 +201,24 @@ class CleaningTests(unittest.TestCase):
         self.assertFalse(p.is_clean("a"))
         assert_value(self, p, "a", 8)
 
+    def test_peer_completion_failure_does_not_publish_local_backup(self):
+        s, p, _, _ = system()
+        s.create("a")
+        fill(p, "a", 7)
+        p.start_clean("a")
+
+        def reconcile(value):
+            if isinstance(value, tuple):
+                return [value, (True, "peer DMA failed")]
+            return [value, value]
+
+        p.reconcile = reconcile
+        p.poll_cleaning()
+        self.assertFalse(p.cleaning)
+        self.assertFalse(p.is_clean("a"))
+        self.assertEqual(p.metrics["background_failures"], 1)
+        assert_value(self, p, "a", 7)
+
 
 class AdmissionTests(unittest.TestCase):
     def test_commit_bypasses_blocked_head_and_releases_transaction(self):
@@ -288,6 +307,33 @@ class AdmissionTests(unittest.TestCase):
         )
         s.begin("a", "tx")
         self.assertEqual(before, s.fairness.summary("default")["samples"])
+
+    def test_cancelling_blocked_head_unblocks_resident_query(self):
+        s, _, clock, q = system(published=2)
+        for name in ("a", "hot", "cold"):
+            s.create(name)
+        s.begin("a", "tx")
+        q.enqueue(
+            None, dict(id="head", action="begin", session="cold", transaction="wait")
+        )
+        clock.advance()
+        q.enqueue(
+            None,
+            dict(id="hot", action="prepare", session="hot", request_id=query("hot")),
+        )
+        execute = q.control.dispatch
+
+        def reply(env):
+            try:
+                return {"ok": True, "result": execute(env)}
+            except SlotWait as error:
+                return {"ok": False, "error_type": "SlotWait", "error": str(error)}
+
+        self.assertEqual(q.drain(reply), [])
+        q.cancel("head")
+        q.drain(reply)
+        self.assertTrue(s.has_active_request("hot"))
+        self.assertFalse(q.pending)
 
     def test_admission_timings_are_nonnegative_and_partition_total(self):
         s, _, _, q = system()

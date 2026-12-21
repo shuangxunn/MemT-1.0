@@ -22,6 +22,7 @@ class MemFairness:
         self.fixed_time = None
         self.idle_since = {}
         self.accessed = {}
+        self.tenant_last_access = {}
         self.stacks = defaultdict(OrderedDict)
         self.samples = defaultdict(deque)
         self.pending = {}  # ticket -> (tenant, session, new candidate)
@@ -60,6 +61,9 @@ class MemFairness:
         cutoff = self.now() - self.config.imr_window_seconds
         tenants = set(self.counts()) | {t for t, _, _ in self.pending.values()}
         tenants.update(t for t, when in self.accessed.values() if when > cutoff)
+        tenants.update(
+            t for t, when in self.tenant_last_access.items() if when > cutoff
+        )
         tenants.update(extra)
         total = sum(self.weight(t) for t in tenants)
         return {
@@ -98,6 +102,7 @@ class MemFairness:
         stack[session] = None
         stack.move_to_end(session, last=False)
         self.accessed[session] = (tenant, self.now())
+        self.tenant_last_access[tenant] = self.now()
         self.metrics["accesses"] += 1
         self.tenant_metrics[tenant]["accesses"] += 1
         self.tenant_metrics[tenant]["actual_misses"] += sample["actual_miss"]

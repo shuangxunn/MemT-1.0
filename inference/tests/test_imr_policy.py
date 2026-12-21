@@ -90,6 +90,16 @@ class ShadowPolicyTests(unittest.TestCase):
         self.assertEqual(p.summary("A")["samples"], 0)
         self.assertNotIn("A", p.stacks)
 
+    def test_closing_last_session_does_not_erase_recent_tenant_reference(self):
+        p, s, clock = policy()
+        s.tenants["a"] = "A"
+        p.record_access(p.preview_access("a"))
+        p.forget("a")
+        del s.tenants["a"]
+        self.assertEqual(p.references(), {"A": 2})
+        clock.advance(121)
+        self.assertEqual(p.references(), {})
+
     def test_reference_union_and_dynamic_weight_change_without_stack_reset(self):
         p, s, clock = policy(capacity=3, weights={"A": 2})
         s.tenants.update(a="A", b="B")
