@@ -291,9 +291,9 @@ def install_scheduler_hooks():
     from memt_sglang.protocol import is_memt_rid
     from memt_sglang.runtime.control import PREFIX
     from memt_sglang.runtime.mem_admission import (
-        ALLOCATING_ACTIONS,
         MemAdmission,
         execute_control,
+        needs_admission,
     )
 
     if getattr(Scheduler, "_memt_control_installed", False):
@@ -337,7 +337,7 @@ def install_scheduler_hooks():
 
             self._memt_admission.sessions.pool.agree = agree
         queue = self._memt_admission
-        # A single wall clock determines H, Q and integration on the TP group.
+        # One leader clock determines queue order, IMR windows and wall-clock aging.
         now = monotonic() if self.ps.attn_tp_rank == 0 else None
         if self.ps.attn_tp_size > 1:
             values = [now]
@@ -383,7 +383,7 @@ def install_scheduler_hooks():
                         output, item["request"]
                     )
                 result["result"] = {"cancelled": item is not None}
-            elif envelope["action"] in ALLOCATING_ACTIONS:
+            elif needs_admission(envelope):
                 queue.enqueue(request, envelope)
                 return None
             else:
@@ -419,8 +419,7 @@ def install_scheduler_hooks():
 
     def sleep(self):
         if hasattr(self, "_memt_admission") and self._memt_admission.pending:
-            # Native idle sleep polls for one second. Pending Q timers must wake
-            # without ingress; a short sleep avoids spinning while awaiting Q.
+            # Keep admission/cleaning progress observable without busy spinning.
             import time
 
             time.sleep(0.005)

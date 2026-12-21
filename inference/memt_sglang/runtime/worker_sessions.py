@@ -49,7 +49,6 @@ class WorkerSessions:
         self._access_order = 0
         self.fairness = MemFairness(self, config, **policy_options)
         self.pool.transfer_observer = self._transfer_stat
-        self.time_share = False
 
     def _transfer_stat(self, session, direction, nbytes):
         self.fairness.tenant_metrics[self.tenants[session]][direction] += nbytes
@@ -60,12 +59,9 @@ class WorkerSessions:
         self.fairness.touch(session)
 
     def _make_room(self, tenant, needed=1, *, exclude=()):
-        victims = self.fairness.victims(
-            tenant, needed, exclude=exclude, time_share=self.time_share
-        )
+        victims = self.fairness.victims(tenant, needed, exclude=exclude)
         for victim in victims:
             self.pool.spill(victim)
-            self.fairness.resident_since.pop(victim, None)
             self.fairness.metrics["evictions"] += 1
             self.fairness.tenant_metrics[self.tenants[victim]]["evictions"] += 1
             self.fairness.account()
@@ -73,7 +69,6 @@ class WorkerSessions:
 
     def ensure_resident(self, session):
         self.require(session)
-        self._touch(session)
         if session in self.pool.sessions:
             return
         if not self.pool.exists(session):
@@ -82,16 +77,13 @@ class WorkerSessions:
             self.pool.restore(session)
         else:
             victim = self.fairness.victims(
-                self.tenants[session], 1, exclude=(session,), time_share=self.time_share
+                self.tenants[session], 1, exclude=(session,)
             )[0]
             self.pool.swap(session, victim)
-            self.fairness.resident_since.pop(victim, None)
             self.fairness.metrics["evictions"] += 1
             self.fairness.tenant_metrics[self.tenants[victim]]["evictions"] += 1
-        self.fairness.resident_since[session] = self.fairness.now()
         self.fairness.metrics["restorations"] += 1
         self.fairness.account()
-        self._touch(session)
 
     def create(self, session, source=None, *, memory_read=True, tenant_id=None):
         if session in self.memory_read:
@@ -105,7 +97,7 @@ class WorkerSessions:
         )
         if source is not None and tenant != self.tenants[source]:
             raise SessionError("Clones must inherit the source tenant")
-        # Temporary demand participates in the guarantee before registration.
+        # Register passive reference membership during direct creation.
         self.fairness.pending["direct-create"] = (tenant, session, False)
         try:
             self._make_room(tenant, exclude=(() if source is None else (source,)))
@@ -120,7 +112,6 @@ class WorkerSessions:
         if source is not None:
             self._touch(source)
         self._touch(session)
-        self.fairness.resident_since[session] = self.fairness.now()
         self.fairness.account()
 
     def require(self, session):
@@ -149,12 +140,11 @@ class WorkerSessions:
         self.require(session)
         if session in self.transactions:
             if self.transactions[session].id == transaction:
-                self._touch(session)
                 return
             raise SessionError("Session already has a transaction")
         if len(self.transactions) >= self.pool.max_commits:
             raise SlotWait("Transaction capacity exhausted; waiting")
-        self._touch(session)
+        sample = self.fairness.preview_access(session)
         needed = 1 + int(session not in self.pool.sessions)
         self.fairness.pending["direct-begin"] = (self.tenants[session], session, True)
         try:
@@ -162,7 +152,6 @@ class WorkerSessions:
                 self.tenants[session],
                 needed,
                 exclude=(session,),
-                time_share=self.time_share,
             )
             # Restore first through a swap at a full CPU budget, after preflight.
             if session not in self.pool.sessions and not self.pool.free_slots:
@@ -170,14 +159,11 @@ class WorkerSessions:
                 self.pool.swap(session, victim)
                 self.fairness.metrics["evictions"] += 1
                 self.fairness.tenant_metrics[self.tenants[victim]]["evictions"] += 1
-                self.fairness.resident_since.pop(victim, None)
-                self.fairness.resident_since[session] = self.fairness.now()
                 self.fairness.account()
             for victim in victims:
                 self.pool.spill(victim)
                 self.fairness.metrics["evictions"] += 1
                 self.fairness.tenant_metrics[self.tenants[victim]]["evictions"] += 1
-                self.fairness.resident_since.pop(victim, None)
                 self.fairness.account()
         finally:
             self.fairness.pending.pop("direct-begin", None)
@@ -191,6 +177,7 @@ class WorkerSessions:
         self.transactions[session] = Transaction(
             transaction, slot, has_memory=self.has_memory[session]
         )
+        self.fairness.record_access(sample)
         self._touch(session)
         self.fairness.account()
 
@@ -218,12 +205,20 @@ class WorkerSessions:
                 raise SessionError(
                     "Commit nonce already used; inspect transaction status"
                 )
+        sample = (
+            self.fairness.preview_access(request.session)
+            if transaction_state is None
+            else None
+        )
         self.ensure_resident(request.session)
         slot = self.pool.sessions[request.session]
         if transaction_state is not None:
             slot = transaction_state.slot
             transaction_state.receipts[receipt] = ReceiptStatus.PENDING
         self.requests[rid] = PreparedRequest(request, slot, receipt=receipt)
+        if sample is not None:
+            self.fairness.record_access(sample)
+        self._touch(request.session)
 
     def advance(self, rid, count):
         """Record a commit whose forward already wrote the transaction slot."""
@@ -275,7 +270,6 @@ class WorkerSessions:
         }
         del self.transactions[session]
         self._touch(session)
-        self.fairness.resident_since[session] = self.fairness.now()
         self.fairness.account()
 
     def abort(self, session, transaction):
@@ -337,8 +331,7 @@ class WorkerSessions:
             self.has_memory.pop(session, None)
             self.last_used.pop(session, None)
             self.tenants.pop(session, None)
-            self.fairness.accessed.pop(session, None)
-            self.fairness.resident_since.pop(session, None)
+            self.fairness.forget(session)
         else:
             self._touch(session)
         self.fairness.account()

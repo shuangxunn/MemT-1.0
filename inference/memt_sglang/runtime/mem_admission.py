@@ -1,10 +1,23 @@
-"""Deferred worker control: waiting never blocks the native forward loop."""
+"""One waiting/weight queue; established transactions never re-enter it."""
 
-from memt_sglang.protocol import SessionError
+from time import perf_counter
+
+from memt_sglang.protocol import MemoryRequest, SessionError
 from memt_sglang.runtime.control import WorkerControl
-from memt_sglang.runtime.fairness import SlotWait
 
 ALLOCATING_ACTIONS = {"create", "begin", "prepare", "export"}
+
+
+def needs_admission(envelope):
+    if envelope["action"] not in ALLOCATING_ACTIONS:
+        return False
+    if envelope["action"] == "prepare":
+        # Malformed RIDs are dispatched for the normal validation/error reply.
+        try:
+            return MemoryRequest.from_rid(envelope["request_id"]).operation != "commit"
+        except (KeyError, ValueError):
+            return False
+    return True
 
 
 class MemAdmission:
@@ -14,9 +27,12 @@ class MemAdmission:
         self.sessions = self.control.sessions
         self.policy = self.sessions.fairness
         self.pending = {}
+        self.policy.queue_items = self.pending
         self.sequence = 0
 
     def enqueue(self, request, envelope):
+        if envelope["id"] in self.pending:
+            return
         session = envelope["session"]
         tenant = self.sessions.tenants.get(
             session, envelope.get("tenant_id", "default")
@@ -27,6 +43,9 @@ class MemAdmission:
             "envelope": envelope,
             "sequence": self.sequence,
             "started": self.policy.now(),
+            "wall_started": perf_counter(),
+            "writeback_seconds": 0.0,
+            "restore_seconds": 0.0,
         }
         self.policy.pending[envelope["id"]] = (
             tenant,
@@ -36,16 +55,12 @@ class MemAdmission:
         self.policy.metrics["submitted"] += 1
         self.policy.tenant_metrics[tenant]["submitted"] += 1
 
-    def cancel(self, ticket):
+    def cancel(self, ticket, *, cancelled=True):
         item = self.pending.pop(ticket, None)
-        self.policy.pending.pop(ticket, None)
-        if item:
+        identity = self.policy.pending.pop(ticket, None)
+        if item is not None and cancelled:
             self.policy.metrics["cancelled"] += 1
-            tenant = self.sessions.tenants.get(
-                item["envelope"]["session"],
-                item["envelope"].get("tenant_id", "default"),
-            )
-            self.policy.tenant_metrics[tenant]["cancelled"] += 1
+            self.policy.tenant_metrics[identity[0]]["cancelled"] += 1
         return item
 
     def cancel_session(self, session, rid=None):
@@ -58,90 +73,46 @@ class MemAdmission:
                 cancelled.append(self.cancel(ticket))
         return cancelled
 
-    def _restore_ready(self, item):
-        env = item["envelope"]
-        session = env["session"]
-        s = self.sessions
-        if env["action"] == "create":
-            source = env.get("source")
-            if source not in s.pool.cpu_sessions:
-                return False
-            tenant = self.policy.pending[env["id"]][0]
-            try:
-                self.policy.victims(tenant, 1, exclude=(source,), time_share=True)
-            except SlotWait:
-                return False
-            return True
-        if session in s.pool.sessions or session not in s.pool.cpu_sessions:
-            return False
-        if env["action"] == "begin" and len(s.transactions) >= s.pool.max_commits:
-            return False
-        needed = 1 + int(env["action"] == "begin")
-        try:
-            self.policy.victims(
-                s.tenants[session], needed, exclude=(session,), time_share=True
-            )
-        except SlotWait:
-            return False
-        return True
-
     def drain(self, execute):
-        """execute returns the consensus reply; only successful work is charged."""
-        if not self.pending:
-            return []
-        ready = {
-            ticket for ticket, item in self.pending.items() if self._restore_ready(item)
-        }
-        saved_deficits = self.policy.deficits.copy()
-        saved_cursor = self.policy.drr_cursor
-        restore_tenant = self.policy.restore_turn(
-            [self.policy.pending[t][0] for t in ready]
-        )
-        restored = False
         completed = []
-        blocked_tenants = set()
         for ticket in self.policy.order(self.pending):
             item = self.pending[ticket]
             tenant = self.policy.pending[ticket][0]
-            if tenant in blocked_tenants:
-                continue
-            # Earlier admissions can evict a previously resident session. Its
-            # newly required upload must participate in the next DRR selection.
-            if ticket not in ready and self._restore_ready(item):
-                blocked_tenants.add(tenant)
-                continue
-            if ticket in ready and (restored or tenant != restore_tenant):
-                blocked_tenants.add(tenant)
-                continue
-            self.sessions.time_share = True
-            try:
-                result = execute(item["envelope"])
-            finally:
-                self.sessions.time_share = False
+            pool = self.sessions.pool
+            before = dict(pool.metrics)
+            result = execute(item["envelope"])
+            for key in ("writeback_seconds", "restore_seconds"):
+                item[key] += max(0.0, pool.metrics.get(key, 0.0) - before.get(key, 0.0))
             if result.get("error_type") == "SlotWait":
-                blocked_tenants.add(tenant)
-                continue
-            self.cancel(ticket)
-            # cancel() also performs cleanup; this was completion, not cancellation.
-            self.policy.metrics["cancelled"] -= 1
-            self.policy.tenant_metrics[tenant]["cancelled"] -= 1
-            self.policy.metrics["completed"] += 1
-            self.policy.tenant_metrics[tenant]["completed"] += 1
-            self.policy.metrics["wait_seconds"] += self.policy.now() - item["started"]
-            self.policy.tenant_metrics[tenant]["wait_seconds"] += (
-                self.policy.now() - item["started"]
-            )
-            if ticket in ready and result["ok"]:
-                restored = True
+                item["blocked_reason"] = result.get("error")
+                break  # No ordinary hot query can renew a lock past this head.
+            self.cancel(ticket, cancelled=False)
+            total = max(0.0, perf_counter() - item["wall_started"])
+            wb, restore = item["writeback_seconds"], item["restore_seconds"]
+            record = {
+                "ticket": ticket,
+                "session": item["envelope"]["session"],
+                "tenant_id": tenant,
+                "action": item["envelope"]["action"],
+                "ok": result["ok"],
+                "O_seconds": total,
+                "W_admit_seconds": max(0.0, total - wb - restore),
+                "T_wb_seconds": wb,
+                "T_restore_seconds": restore,
+                "timing_scope": "worker queue to Mem ready; local TP rank",
+            }
+            self.policy.path_records.append(record)
+            counter = "completed" if result["ok"] else "failed"
+            for counts in (self.policy.metrics, self.policy.tenant_metrics[tenant]):
+                counts[counter] += 1
+                counts["wait_seconds"] += record["W_admit_seconds"]
+            if isinstance(result.get("result"), dict):
+                result["result"]["mem_admission"] = record
             completed.append((item["request"], result))
-        if not restored:
-            self.policy.deficits = saved_deficits
-            self.policy.drr_cursor = saved_cursor
         return completed
 
 
 def execute_control(scheduler, envelope):
-    """Uniform error envelope, including a transient SlotWait reply for queueing."""
     result = {"rank": scheduler.ps.dp_rank or 0, "ok": True, "result": None}
     try:
         result["result"] = WorkerControl(scheduler).dispatch(envelope)

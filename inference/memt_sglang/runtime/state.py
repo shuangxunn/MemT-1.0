@@ -63,6 +63,7 @@ class StatePool:
         self.versions = {}
         self.cpu_versions = {}
         self.transferring = set()
+        self.cleaning = {}
         self.agree = None
         self.transfer_observer = None
         self.metrics = {"writeback_bytes": 0, "restore_bytes": 0, "clean_evictions": 0}

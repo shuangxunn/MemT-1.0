@@ -41,9 +41,13 @@ class RuntimeConfig:
     min_kv_tokens: int = 1
     max_cpu_state_bytes: int | None = None
     tenant_weights: dict[str, float] = data_field(default_factory=dict)
-    fairness_alpha: float = 0.5
-    active_window_seconds: float = 300.0
-    min_residency_seconds: float = 2.0
+    age_tau_seconds: float = 60.0
+    imr_window_seconds: float = 120.0
+    imr_smoothing_count: float = 2.0
+    imr_gain: float = 4.0
+    imr_power: float = 2.0
+    dirty_penalty: float = 0.25
+    max_inflight_cleans: int = 1
 
     def __post_init__(self):
         for field in fields(self):
@@ -61,18 +65,32 @@ class RuntimeConfig:
                         raise ValueError("Tenant weights must be finite and positive")
                 continue
             if field.name in {
-                "fairness_alpha",
-                "active_window_seconds",
-                "min_residency_seconds",
+                "age_tau_seconds",
+                "imr_window_seconds",
+                "imr_smoothing_count",
+                "imr_gain",
+                "imr_power",
+                "dirty_penalty",
             }:
                 if (
                     type(value) not in (int, float)
                     or not math.isfinite(value)
-                    or value <= 0
+                    or value < 0
                 ):
-                    raise ValueError(f"{field.name} must be finite and positive")
-                if field.name == "fairness_alpha" and value > 1:
-                    raise ValueError("fairness_alpha must be at most 1")
+                    raise ValueError(f"{field.name} must be finite and nonnegative")
+                if (
+                    field.name in {"age_tau_seconds", "imr_window_seconds"}
+                    and value == 0
+                ):
+                    raise ValueError(f"{field.name} must be positive")
+                if field.name == "imr_power" and value < 1:
+                    raise ValueError("imr_power must be at least 1")
+                continue
+            if field.name == "max_inflight_cleans":
+                if type(value) is not int or value < 0:
+                    raise ValueError(
+                        "max_inflight_cleans must be a nonnegative integer"
+                    )
                 continue
             if field.name == "max_cpu_state_bytes":
                 if value is not None and (type(value) is not int or value < 0):
@@ -99,15 +117,23 @@ class RuntimeConfig:
         if not isinstance(value, Mapping):
             raise ValueError("HF config requires a top-level memt_runtime object")
         expected = {field.name for field in fields(cls)}
-        optional = {
-            "max_cpu_state_bytes",
-            "tenant_weights",
+        optional = expected - {
+            "max_sessions_per_rank",
+            "max_inflight_commits_per_rank",
+            "min_kv_tokens",
+        }
+        missing = expected - value.keys() - optional
+        unknown = value.keys() - expected
+        legacy = unknown & {
             "fairness_alpha",
             "active_window_seconds",
             "min_residency_seconds",
         }
-        missing = expected - value.keys() - optional
-        unknown = value.keys() - expected
+        if legacy:
+            raise ValueError(
+                f"Legacy fairness fields {sorted(legacy)} are unsupported by imr-v1; "
+                "remove alpha/H/Q and use age_tau_seconds and imr_window_seconds"
+            )
         if missing or unknown:
             raise ValueError(
                 "Invalid memt_runtime fields: "
