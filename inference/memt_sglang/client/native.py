@@ -131,11 +131,14 @@ class NativeClient:
         *,
         source=None,
         source_lease=None,
+        tenant_id=None,
         memory_read=None,
         epoch=None,
     ):
         session = session or uuid4().hex
         args = {"source": source, "source_lease": source_lease}
+        if tenant_id is not None:
+            args["tenant_id"] = tenant_id
         if memory_read is not None:
             args["memory_read"] = memory_read
         if epoch is not None:

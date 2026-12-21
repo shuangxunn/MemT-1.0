@@ -33,8 +33,9 @@ class ControlChannel:
     async def call(self, rank, action, **payload):
         from sglang.srt.managers.io_struct import GetInternalStateReq
 
+        ticket = uuid4().hex
         rid = PREFIX + json.dumps(
-            {"id": uuid4().hex, "rank": rank, "action": action, **payload},
+            {"id": ticket, "rank": rank, "action": action, **payload},
             separators=(",", ":"),
         )
         future = asyncio.get_running_loop().create_future()
@@ -56,6 +57,17 @@ class ControlChannel:
                 }.get(result.get("error_type"), SessionError)
                 raise error_type(result["error"])
             return result["result"]
+        except (asyncio.CancelledError, TimeoutError):
+            cancel_rid = PREFIX + json.dumps(
+                {
+                    "id": uuid4().hex,
+                    "rank": rank,
+                    "action": "cancel_admission",
+                    "ticket": ticket,
+                }
+            )
+            self.manager._dispatch_to_scheduler(GetInternalStateReq(rid=cancel_rid))
+            raise
         finally:
             self.pending.pop(rid, None)
 
@@ -108,6 +120,7 @@ class WorkerControl:
             session,
             envelope.get("source"),
             memory_read=envelope.get("memory_read", True),
+            tenant_id=envelope.get("tenant_id"),
         )
         if envelope.get("retain_kv"):
             try:
@@ -210,15 +223,18 @@ class WorkerControl:
     def _snapshot_slot(self, envelope, *, require_transaction):
         session = envelope["session"]
         self.sessions.require(session)
+        if self.sessions.has_active_request(session):
+            raise SessionError("Snapshot requires no active request")
         transaction = envelope.get("transaction")
         if transaction is not None:
             slot = self.sessions.transaction(session, transaction).slot
         elif require_transaction or session in self.sessions.transactions:
             raise SessionError("Import or pending writes require a transaction")
         else:
+            self.sessions.ensure_resident(session)
             slot = self.sessions.pool.sessions[session]
-        if self.sessions.has_active_request(session):
-            raise SessionError("Snapshot requires no active request")
+        if transaction is not None:
+            self.sessions.ensure_resident(session)
         return slot
 
     @staticmethod

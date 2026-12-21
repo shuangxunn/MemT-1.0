@@ -205,14 +205,17 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
                 shapes,
                 max_sessions_per_rank=config.max_sessions_per_rank,
                 max_inflight_commits_per_rank=config.max_inflight_commits_per_rank,
+                max_cpu_state_bytes=config.max_cpu_state_bytes,
                 device=device,
             )
-            self.model.memt_runtime = MemoryRuntime(pool)
+            self.model.memt_runtime = MemoryRuntime(pool, config)
             free_after = _measure_free_gib(self)
             logger.info(
-                "MemT state pool: %d bytes, free before=%.6f GiB, free after=%.6f GiB "
-                "(world minimum); eager KV estimate=%d bytes",
+                "MemT state pool: %d GPU bytes and %d CPU state bytes, "
+                "free before=%.6f GiB, free after=%.6f GiB (world minimum); "
+                "eager KV estimate=%d bytes",
                 pool.nbytes,
+                pool.max_cpu_state_bytes,
                 free_before,
                 free_after,
                 budget.remaining_bytes,
@@ -285,8 +288,13 @@ def install_scheduler_hooks():
     from sglang.srt.managers.io_struct import AbortReq, GetInternalStateReqOutput
     from sglang.srt.managers.scheduler import Scheduler
 
-    from memt_sglang.protocol import SessionError, is_memt_rid
-    from memt_sglang.runtime.control import PREFIX, worker_control
+    from memt_sglang.protocol import is_memt_rid
+    from memt_sglang.runtime.control import PREFIX
+    from memt_sglang.runtime.mem_admission import (
+        ALLOCATING_ACTIONS,
+        MemAdmission,
+        execute_control,
+    )
 
     if getattr(Scheduler, "_memt_control_installed", False):
         return
@@ -303,6 +311,53 @@ def install_scheduler_hooks():
         install_phase_overlap(Scheduler, prefill=prefill, decode=decode)
     native_control = Scheduler.get_internal_state
     native_generate = Scheduler.handle_generate_request
+    native_inputs = Scheduler.process_input_requests
+    native_sleep = Scheduler.maybe_sleep_on_idle
+
+    def consensus(self, value):
+        if self.ps.attn_tp_size == 1:
+            return [value]
+        values = [None] * self.ps.attn_tp_size
+        torch.distributed.all_gather_object(values, value, group=self.attn_tp_cpu_group)
+        return values
+
+    def admission(self):
+        from time import monotonic
+
+        if not hasattr(self, "_memt_admission"):
+            self._memt_admission = MemAdmission(self)
+
+            def agree(error):
+                errors = consensus(self, None if error is None else str(error))
+                if any(e is not None for e in errors):
+                    raise RuntimeError(
+                        "MemT transfer failed: "
+                        + next(e for e in errors if e is not None)
+                    )
+
+            self._memt_admission.sessions.pool.agree = agree
+        queue = self._memt_admission
+        # A single wall clock determines H, Q and integration on the TP group.
+        now = monotonic() if self.ps.attn_tp_rank == 0 else None
+        if self.ps.attn_tp_size > 1:
+            values = [now]
+            leader = torch.distributed.get_global_rank(self.attn_tp_cpu_group, 0)
+            torch.distributed.broadcast_object_list(
+                values, src=leader, group=self.attn_tp_cpu_group
+            )
+            now = values[0]
+        queue.policy.fixed_time = now
+        queue.policy.account()
+        return queue
+
+    def execute(self, envelope):
+        self.forward_stream.synchronize()
+        with torch.cuda.stream(self.forward_stream):
+            result = execute_control(self, envelope)
+        self.forward_stream.synchronize()
+        results = consensus(self, result)
+        errors = [r for r in results if not r["ok"]]
+        return errors[0] if errors else results[0]
 
     def control(self, request):
         if not (request.rid or "").startswith(PREFIX):
@@ -311,26 +366,66 @@ def install_scheduler_hooks():
         rank = self.ps.dp_rank or 0
         result = {"rank": rank, "ok": True, "result": None}
         if rank == envelope["rank"]:
-            # Eager scheduling serializes CPU control and forward; synchronize
-            # just this rank's stream before freeing/copying memory slots.
-            self.forward_stream.synchronize()
-            try:
-                with torch.cuda.stream(self.forward_stream):
-                    result["result"] = worker_control(self, envelope)
-                self.forward_stream.synchronize()
-            except (ValueError, SessionError, OSError) as error:
-                result.update(
-                    ok=False, error=str(error), error_type=type(error).__name__
-                )
-            if self.ps.attn_tp_size > 1:
-                values = [None] * self.ps.attn_tp_size
-                torch.distributed.all_gather_object(
-                    values, result, group=self.attn_tp_cpu_group
-                )
-                errors = [value for value in values if not value["ok"]]
-                if errors:
-                    result = errors[0]
+            queue = admission(self)
+            if envelope["action"] == "cancel_admission":
+                item = queue.cancel(envelope["ticket"])
+                if item:
+                    cancelled = {
+                        "rank": rank,
+                        "ok": False,
+                        "error": "MemT admission cancelled",
+                        "error_type": "SessionError",
+                    }
+                    output = GetInternalStateReqOutput(
+                        rid=item["request"].rid, internal_state=cancelled
+                    )
+                    self.ipc_channels.send_to_tokenizer.send_output(
+                        output, item["request"]
+                    )
+                result["result"] = {"cancelled": item is not None}
+            elif envelope["action"] in ALLOCATING_ACTIONS:
+                queue.enqueue(request, envelope)
+                return None
+            else:
+                if envelope["action"] in {"fence", "reset", "close"}:
+                    for item in queue.cancel_session(
+                        envelope["session"], envelope.get("request_id")
+                    ):
+                        cancelled = {
+                            "rank": rank,
+                            "ok": False,
+                            "error": "MemT admission fenced",
+                            "error_type": "SessionError",
+                        }
+                        output = GetInternalStateReqOutput(
+                            rid=item["request"].rid, internal_state=cancelled
+                        )
+                        self.ipc_channels.send_to_tokenizer.send_output(
+                            output, item["request"]
+                        )
+                result = execute(self, envelope)
         return GetInternalStateReqOutput(rid=request.rid, internal_state=result)
+
+    def inputs(self, requests):
+        result = native_inputs(self, requests)
+        if hasattr(self, "_memt_admission") and self._memt_admission.pending:
+            queue = admission(self)
+            for request, reply in queue.drain(lambda env: execute(self, env)):
+                output = GetInternalStateReqOutput(
+                    rid=request.rid, internal_state=reply
+                )
+                self.ipc_channels.send_to_tokenizer.send_output(output, request)
+        return result
+
+    def sleep(self):
+        if hasattr(self, "_memt_admission") and self._memt_admission.pending:
+            # Native idle sleep polls for one second. Pending Q timers must wake
+            # without ingress; a short sleep avoids spinning while awaiting Q.
+            import time
+
+            time.sleep(0.005)
+            return
+        return native_sleep(self)
 
     def generate(self, request, *args, **kwargs):
         if is_memt_rid(request.rid):
@@ -343,4 +438,6 @@ def install_scheduler_hooks():
 
     Scheduler.get_internal_state = control
     Scheduler.handle_generate_request = generate
+    Scheduler.process_input_requests = inputs
+    Scheduler.maybe_sleep_on_idle = sleep
     Scheduler._memt_control_installed = True
