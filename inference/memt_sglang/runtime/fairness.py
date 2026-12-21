@@ -25,6 +25,7 @@ class MemFairness:
         self.tenant_last_access = {}
         self.stacks = defaultdict(OrderedDict)
         self.samples = defaultdict(deque)
+        self.sample_totals = defaultdict(Counter)
         self.pending = {}  # ticket -> (tenant, session, new candidate)
         self.queue_items = {}
         self.metrics = Counter()
@@ -98,6 +99,8 @@ class MemFairness:
         self.samples[tenant].append(
             (self.now(), sample["actual_miss"], sample["base_miss"])
         )
+        self.sample_totals[tenant]["actual"] += sample["actual_miss"]
+        self.sample_totals[tenant]["base"] += sample["base_miss"]
         stack = self.stacks[tenant]
         stack[session] = None
         stack.move_to_end(session, last=False)
@@ -110,11 +113,16 @@ class MemFairness:
     def summary(self, tenant):
         events = self.samples.get(tenant, ())
         cutoff = self.now() - self.config.imr_window_seconds
+        totals = self.sample_totals[tenant]
         while events and events[0][0] <= cutoff:
-            events.popleft()
+            _, actual, base = events.popleft()
+            totals["actual"] -= actual
+            totals["base"] -= base
+        if not events:
+            totals.clear()
         n = len(events)
-        actual = sum(item[1] for item in events)
-        base = sum(item[2] for item in events)
+        actual = totals["actual"]
+        base = max(0.0, totals["base"])
         denominator = n + self.config.imr_smoothing_count
         return {
             "samples": n,

@@ -67,7 +67,10 @@ class ShadowPolicyTests(unittest.TestCase):
 
     def test_baseline_benefits_offset_harm_before_clipping(self):
         p, _, _ = policy()
-        p.samples["A"].extend([(p.now(), 0, 1), (p.now(), 1, 0)])
+        for actual, base in [(0, 1), (1, 0)]:
+            p.record_access(
+                dict(tenant="A", session="a", actual_miss=actual, base_miss=base)
+            )
         self.assertEqual(p.summary("A")["imr"], 0)
 
     def test_expiry_zeroes_feedback_but_does_not_rebuild_stack(self):
@@ -131,7 +134,8 @@ class ShadowPolicyTests(unittest.TestCase):
         s.pool.sessions.update(a=0, b=1)
         p.touch("a")
         p.touch("b")
-        p.samples["A"].extend([(p.now(), 1, 0)] * 10)
+        for _ in range(10):
+            p.record_access(dict(tenant="A", session="a", actual_miss=1, base_miss=0))
         self.assertEqual(p.victims("A", 1), ["b"])
         s.transactions["b"] = object()
         self.assertEqual(p.victims("B", 1), ["a"])
