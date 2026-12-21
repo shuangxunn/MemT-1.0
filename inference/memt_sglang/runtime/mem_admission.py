@@ -8,9 +8,13 @@ from memt_sglang.runtime.control import WorkerControl
 ALLOCATING_ACTIONS = {"create", "begin", "prepare", "export"}
 
 
-def needs_admission(envelope):
+def needs_admission(envelope, sessions=None):
     if envelope["action"] not in ALLOCATING_ACTIONS:
         return False
+    if envelope["action"] == "begin" and sessions is not None:
+        existing = sessions.transactions.get(envelope["session"])
+        if existing is not None and existing.id == envelope.get("transaction"):
+            return False
     if envelope["action"] == "prepare":
         # Malformed RIDs are dispatched for the normal validation/error reply.
         try:
@@ -101,6 +105,21 @@ class MemAdmission:
                 "T_restore_seconds": restore,
                 "timing_scope": "worker queue to Mem ready; local TP rank",
             }
+            timings = pool._consensus(
+                {
+                    key: record[key]
+                    for key in (
+                        "O_seconds",
+                        "W_admit_seconds",
+                        "T_wb_seconds",
+                        "T_restore_seconds",
+                    )
+                }
+            )
+            record["tp_rank_timings"] = timings
+            record["group_critical_path"] = max(
+                timings, key=lambda value: value["O_seconds"]
+            )
             self.policy.path_records.append(record)
             counter = "completed" if result["ok"] else "failed"
             for counts in (self.policy.metrics, self.policy.tenant_metrics[tenant]):

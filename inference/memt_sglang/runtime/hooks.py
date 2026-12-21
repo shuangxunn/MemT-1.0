@@ -336,6 +336,9 @@ def install_scheduler_hooks():
                     )
 
             self._memt_admission.sessions.pool.agree = agree
+            self._memt_admission.sessions.pool.reconcile = lambda value: consensus(
+                self, value
+            )
         queue = self._memt_admission
         # One leader clock determines queue order, IMR windows and wall-clock aging.
         now = monotonic() if self.ps.attn_tp_rank == 0 else None
@@ -357,6 +360,32 @@ def install_scheduler_hooks():
         self.forward_stream.synchronize()
         results = consensus(self, result)
         errors = [r for r in results if not r["ok"]]
+        if (
+            not errors
+            and isinstance(result.get("result"), dict)
+            and "mem_fairness" in result["result"]
+        ):
+            results[0]["result"]["mem_tp"] = [
+                {
+                    "tp_rank": index,
+                    "resident": item["result"]["resident"],
+                    "state_version": item["result"]["state_version"],
+                    "gpu_clean": item["result"]["gpu_clean"],
+                    "cpu_backup_valid": item["result"]["cpu_backup_valid"],
+                    "cpu_state_bytes": item["result"]["mem_fairness"][
+                        "cpu_state_bytes"
+                    ],
+                    "tenants": {
+                        tenant: {
+                            key: values[key] for key in ("occupied", "samples", "imr")
+                        }
+                        for tenant, values in item["result"]["mem_fairness"][
+                            "tenants"
+                        ].items()
+                    },
+                }
+                for index, item in enumerate(results)
+            ]
         return errors[0] if errors else results[0]
 
     def control(self, request):
@@ -383,7 +412,7 @@ def install_scheduler_hooks():
                         output, item["request"]
                     )
                 result["result"] = {"cancelled": item is not None}
-            elif needs_admission(envelope):
+            elif needs_admission(envelope, queue.sessions):
                 queue.enqueue(request, envelope)
                 return None
             else:
@@ -408,17 +437,26 @@ def install_scheduler_hooks():
 
     def inputs(self, requests):
         result = native_inputs(self, requests)
-        if hasattr(self, "_memt_admission") and self._memt_admission.pending:
+        if hasattr(self, "_memt_admission"):
             queue = admission(self)
+            pool = queue.sessions.pool
+            pool.poll_cleaning()
             for request, reply in queue.drain(lambda env: execute(self, env)):
                 output = GetInternalStateReqOutput(
                     rid=request.rid, internal_state=reply
                 )
                 self.ipc_channels.send_to_tokenizer.send_output(output, request)
+            for session in queue.policy.clean_candidates():
+                if len(pool.cleaning) >= queue.policy.config.max_inflight_cleans:
+                    break
+                if not pool.start_clean(session, source_stream=self.forward_stream):
+                    break
         return result
 
     def sleep(self):
-        if hasattr(self, "_memt_admission") and self._memt_admission.pending:
+        if hasattr(self, "_memt_admission") and (
+            self._memt_admission.pending or self._memt_admission.sessions.pool.cleaning
+        ):
             # Keep admission/cleaning progress observable without busy spinning.
             import time
 

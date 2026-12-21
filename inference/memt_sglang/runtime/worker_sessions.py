@@ -258,6 +258,7 @@ class WorkerSessions:
             for value in transaction_state.receipts.values()
         ):
             raise SessionError("Transaction has incomplete/aborted requests")
+        self.pool.wait_clean(session)
         old = self.pool.sessions[session]
         self.pool.sessions[session] = transaction_state.slot
         self.has_memory[session] = transaction_state.has_memory
@@ -304,9 +305,14 @@ class WorkerSessions:
             **result,
             "tenant_id": self.tenants[session],
             "resident": session in self.pool.sessions,
+            "state_version": self.pool.versions.get(session),
+            "gpu_clean": session in self.pool.sessions and self.pool.is_clean(session),
+            "cpu_backup_valid": session in self.pool.cpu_sessions
+            and self.pool.cpu_versions.get(session) == self.pool.versions.get(session),
             "mem_fairness": {
                 **self.fairness.snapshot(),
                 "transfers": dict(self.pool.metrics),
+                "cleaning": self.pool.cleaning_snapshot(),
             },
         }
 

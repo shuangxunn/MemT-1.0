@@ -1,8 +1,11 @@
 """Fixed FP32 slots for published memory and transaction candidates."""
 
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from math import prod
+from time import perf_counter
 
 import torch
 
@@ -23,6 +26,17 @@ def state_bytes_per_session(layer_shapes: Mapping[int, tuple[int, ...]]) -> int:
             "Each memory layer requires a nonnegative ID and positive state shape"
         )
     return sum(prod(shape) * torch.float32.itemsize for shape in layer_shapes.values())
+
+
+@dataclass
+class CleanTask:
+    slot: int
+    version: int
+    host: dict
+    event: object
+    start_event: object
+    started: float
+    error: str | None = None
 
 
 class StatePool:
@@ -64,9 +78,12 @@ class StatePool:
         self.cpu_versions = {}
         self.transferring = set()
         self.cleaning = {}
+        self.clean_stream = None
+        self.reconcile = None
+        self.last_clean_error = None
         self.agree = None
         self.transfer_observer = None
-        self.metrics = {"writeback_bytes": 0, "restore_bytes": 0, "clean_evictions": 0}
+        self.metrics = Counter(writeback_bytes=0, restore_bytes=0, clean_evictions=0)
         self._free = list(reversed(range(count)))
 
     @property
@@ -83,12 +100,150 @@ class StatePool:
     def cpu_state_bytes(self) -> int:
         return len(self.cpu_sessions) * self.session_bytes
 
+    @property
+    def reserved_clean_bytes(self):
+        return len(self.cleaning) * self.session_bytes
+
+    def _consensus(self, value):
+        return self.reconcile(value) if self.reconcile is not None else [value]
+
+    def start_clean(self, session, *, source_stream=None):
+        """Start a versioned D2H, reserving backing capacity on every TP rank."""
+        possible = (
+            session in self.sessions
+            and session not in self.cleaning
+            and session not in self.transferring
+            and not self.is_clean(session)
+            and self.cpu_state_bytes + self.reserved_clean_bytes + self.session_bytes
+            <= self.max_cpu_state_bytes
+        )
+        if not all(self._consensus(possible)):
+            return False
+        slot = self.sessions[session]
+        device = next(iter(self.storage.values())).device
+        event = start = None
+        host = None
+        error = None
+        started = perf_counter()
+        try:
+            host = {
+                layer: torch.empty_like(
+                    tensor[slot], device="cpu", pin_memory=device.type == "cuda"
+                )
+                for layer, tensor in self.storage.items()
+            }
+            if device.type == "cuda":
+                if self.clean_stream is None:
+                    self.clean_stream = torch.cuda.Stream(device=device, priority=0)
+                ready = torch.cuda.Event()
+                ready.record(source_stream or torch.cuda.current_stream(device))
+                start = torch.cuda.Event(enable_timing=True)
+                event = torch.cuda.Event(enable_timing=True)
+                with torch.cuda.stream(self.clean_stream):
+                    self.clean_stream.wait_event(ready)
+                    start.record()
+                    for layer, tensor in self.storage.items():
+                        host[layer].copy_(tensor[slot], non_blocking=True)
+                    event.record()
+            else:
+                for layer, tensor in self.storage.items():
+                    host[layer].copy_(tensor[slot])
+        except Exception as exc:
+            error = str(exc)
+        errors = self._consensus(error)
+        if any(e is not None for e in errors):
+            # A peer may have enqueued copies. Retain its pinned destination until
+            # they are drained, even if another rank could not allocate a buffer.
+            if self.clean_stream is not None:
+                self.clean_stream.synchronize()
+            self.last_clean_error = next(e for e in errors if e is not None)
+            self.metrics["background_failures"] += 1
+            return False
+        self.cleaning[session] = CleanTask(
+            slot, self.versions[session], host, event, start, started
+        )
+        self.metrics["background_started"] += 1
+        self.metrics["clean_reserved_peak_bytes"] = max(
+            self.metrics["clean_reserved_peak_bytes"], self.reserved_clean_bytes
+        )
+        return True
+
+    def poll_cleaning(self, only=None):
+        """Nonblocking poll; a clean backup is published only after TP consensus."""
+        for session, task in list(self.cleaning.items()):
+            if only is not None and session != only:
+                continue
+            error = task.error
+            try:
+                ready = error is not None or task.event is None or task.event.query()
+            except Exception as exc:
+                ready, error = True, str(exc)
+            statuses = self._consensus((ready, error))
+            if not all(item[0] for item in statuses):
+                continue
+            errors = [item[1] for item in statuses if item[1] is not None]
+            valid = (
+                self.sessions.get(session) == task.slot
+                and self.versions.get(session) == task.version
+            )
+            valid = all(self._consensus(valid))
+            if errors:
+                # Do not drop a peer's host buffer while its DMA may still run.
+                if self.clean_stream is not None:
+                    self.clean_stream.synchronize()
+                self.last_clean_error = errors[0]
+                self.metrics["background_failures"] += 1
+            elif valid:
+                self.cpu_sessions[session] = task.host
+                self.cpu_versions[session] = task.version
+                self._record_transfer(session, "writeback_bytes")
+                self.metrics["background_writeback_bytes"] += self.session_bytes
+                self.metrics["background_completed"] += 1
+                self.metrics["background_seconds"] += perf_counter() - task.started
+                if task.event is not None:
+                    self.metrics["background_cuda_ms"] += task.start_event.elapsed_time(
+                        task.event
+                    )
+            else:
+                self.metrics["background_invalidated"] += 1
+            del self.cleaning[session]
+
+    def wait_clean(self, session):
+        task = self.cleaning.get(session)
+        if task is None:
+            return
+        started = perf_counter()
+        if task.event is not None:
+            try:
+                task.event.synchronize()
+            except Exception as exc:
+                task.error = str(exc)
+        self.poll_cleaning(only=session)
+        self.metrics["writeback_seconds"] += perf_counter() - started
+        self.metrics["foreground_clean_waits"] += 1
+
+    def cleaning_snapshot(self):
+        return {
+            "inflight": {
+                s: {"slot": t.slot, "version": t.version}
+                for s, t in self.cleaning.items()
+            },
+            "reserved_bytes": self.reserved_clean_bytes,
+            "last_error": self.last_clean_error,
+            "stream_priority": self.clean_stream.priority
+            if self.clean_stream is not None
+            else None,
+        }
+
     def take_slot(self) -> int:
         if not self._free:
             raise CapacityError("No free MemT state slot")
         return self._free.pop()
 
     def return_slot(self, slot: int) -> None:
+        for session, task in list(self.cleaning.items()):
+            if task.slot == slot:
+                self.wait_clean(session)
         if slot in self._free:
             raise RuntimeError("MemT slot returned twice")
         for tensor in self.storage.values():
@@ -108,8 +263,7 @@ class StatePool:
                     for tensor in self.storage.values():
                         tensor[slot].copy_(tensor[self.sessions[source]])
                 elif source in self.cpu_sessions:
-                    for layer, tensor in self.storage.items():
-                        tensor[slot].copy_(self.cpu_sessions[source][layer])
+                    self._upload(slot, self.cpu_sessions[source])
 
         try:
             self._checked(copy)
@@ -131,6 +285,7 @@ class StatePool:
         """Copy a resident session to CPU and return its GPU slot."""
         if session not in self.sessions:
             raise SessionError("Session is not resident on GPU")
+        self.wait_clean(session)
         clean = self.is_clean(session)
         if not clean:
             self._backing_room(exclude=(session,))
@@ -181,12 +336,20 @@ class StatePool:
             raise SessionError("Session has no CPU-backed state")
         if victim not in self.sessions:
             raise SessionError("Eviction victim is not resident on GPU")
-
+        self.wait_clean(victim)
         clean = self.is_clean(victim)
         if not clean and session not in self.cpu_sessions:
             self._backing_room(exclude=(victim,))
         slot = self.sessions[victim]
-        victim_state = self._checked(lambda: self._host(victim))
+        victim_state = (
+            self.cpu_sessions.get(victim)
+            if clean
+            else self._checked(lambda: self._host(victim))
+        )
+        if not clean:
+            self.metrics["foreground_scratch_peak_bytes"] = max(
+                self.metrics["foreground_scratch_peak_bytes"], self.session_bytes
+            )
 
         def upload():
             if session in self.cpu_sessions:
@@ -198,7 +361,13 @@ class StatePool:
         try:
             self._checked(upload)
         except BaseException:
-            self._checked(lambda: self._upload(slot, victim_state))
+            self._checked(
+                lambda: (
+                    self._upload(slot, victim_state)
+                    if victim_state is not None
+                    else self._zero_slot(slot)
+                )
+            )
             raise
 
         del self.sessions[victim]
@@ -214,6 +383,7 @@ class StatePool:
             self.metrics["clean_evictions"] += 1
 
     def zero(self, session: str) -> None:
+        self.wait_clean(session)
         if session in self.sessions:
             slot = self.sessions[session]
             for tensor in self.storage.values():
@@ -224,6 +394,7 @@ class StatePool:
         self.zero_sessions.add(session)
 
     def release(self, session: str) -> None:
+        self.wait_clean(session)
         slot = self.sessions.pop(session, None)
         if slot is not None:
             self.return_slot(slot)
@@ -250,6 +421,7 @@ class StatePool:
         )
 
     def mark_dirty(self, session):
+        self.wait_clean(session)
         self.versions[session] = self.versions.get(session, 0) + 1
         self.zero_sessions.discard(session)
         self._drop_backup(session)
@@ -259,13 +431,18 @@ class StatePool:
         self.cpu_versions.pop(session, None)
 
     def _backing_room(self, *, exclude=()):
-        if self.cpu_state_bytes + self.session_bytes <= self.max_cpu_state_bytes:
+        if (
+            self.cpu_state_bytes + self.reserved_clean_bytes + self.session_bytes
+            <= self.max_cpu_state_bytes
+        ):
             return
         for session in sorted(self.cpu_sessions):
             if session in self.sessions and session not in exclude:
                 self._drop_backup(session)
                 if (
-                    self.cpu_state_bytes + self.session_bytes
+                    self.cpu_state_bytes
+                    + self.reserved_clean_bytes
+                    + self.session_bytes
                     <= self.max_cpu_state_bytes
                 ):
                     return
@@ -273,14 +450,26 @@ class StatePool:
 
     def _host(self, session):
         slot = self.sessions[session]
-        return {
-            layer: tensor[slot].detach().to(device="cpu", copy=True)
-            for layer, tensor in self.storage.items()
-        }
+        started = perf_counter()
+        try:
+            return {
+                layer: tensor[slot].detach().to(device="cpu", copy=True)
+                for layer, tensor in self.storage.items()
+            }
+        finally:
+            self.metrics["writeback_seconds"] += perf_counter() - started
 
     def _upload(self, slot, state):
-        for layer, tensor in self.storage.items():
-            tensor[slot].copy_(state[layer])
+        started = perf_counter()
+        try:
+            for layer, tensor in self.storage.items():
+                tensor[slot].copy_(state[layer])
+        finally:
+            self.metrics["restore_seconds"] += perf_counter() - started
+
+    def _zero_slot(self, slot):
+        for tensor in self.storage.values():
+            tensor[slot].zero_()
 
     def _checked(self, operation):
         error = None

@@ -45,6 +45,7 @@ class Session:
     active_internal: str | None = None
     last_query: str | None = None
     cancelled_query: str | None = None
+    mem_admission: dict = field(default_factory=dict)
 
 
 class SessionService:
@@ -473,7 +474,7 @@ class SessionService:
             state.active_internal = internal.rid
             state.cancelled_query = None
         try:
-            await self._call(
+            observation = await self._call(
                 state,
                 "prepare",
                 request.session,
@@ -481,6 +482,7 @@ class SessionService:
                 transaction=payload.get("memt_transaction"),
                 receipt=request.nonce,
             )
+            state.mem_admission = observation.get("mem_admission", {})
         except BaseException:
             state.busy = False
             state.active_query = state.active_internal = None
@@ -498,6 +500,8 @@ class SessionService:
 
     async def finish(self, request, internal, state, *, success, result=None):
         try:
+            if isinstance(result, dict):
+                result["memt_mem"] = dict(state.mem_admission)
             status = await self._call(
                 state, "fence", request.session, request_id=internal.rid
             )
