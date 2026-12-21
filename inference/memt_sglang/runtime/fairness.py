@@ -66,9 +66,13 @@ class MemFairness:
             t for t, when in self.tenant_last_access.items() if when > cutoff
         )
         tenants.update(extra)
-        total = sum(self.weight(t) for t in tenants)
+        # All TP processes must use identical floating-point reduction order.
+        ordered = sorted(tenants)
+        scale = max((self.weight(t) for t in ordered), default=1.0)
+        total = sum(self.weight(t) / scale for t in ordered)
         return {
-            t: self.sessions.pool.capacity * self.weight(t) / total for t in tenants
+            t: self.sessions.pool.capacity * (self.weight(t) / scale) / total
+            for t in ordered
         }
 
     @staticmethod
