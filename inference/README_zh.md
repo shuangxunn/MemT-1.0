@@ -526,14 +526,14 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 使用 `NativeClient.create_session("s1", tenant_id="alice")` 或 `MemTSession(..., tenant_id="alice")` 指定租户。旧调用归入 `default`，克隆继承源 session 的租户。权重由服务端配置，未配置时为 1，运行期间不动态修改。启动覆盖示例：
 
 ```sh
---json-model-override-args '{"memt_runtime":{"tenant_weights":{"alice":2,"bob":1},"fairness_alpha":0.5,"active_window_seconds":300,"min_residency_seconds":2}}'
+--json-model-override-args '{"memt_runtime":{"tenant_weights":{"alice":2,"bob":1},"age_tau_seconds":60,"imr_window_seconds":120,"imr_gain":4}}'
 ```
 
-H 是活跃窗口，默认 300 秒。按近期前台访问、排队请求和开放事务的需求计量，status/inspect 和内部轮询不刷新活跃时间或 LRU。需求 Dᵢ 是近期或尚未完成访问的不同 session 数，加已打开或等待创建的 candidate 数。加权份额为 `Gᵢ = wᵢ / Σ活跃租户权重`，整数保底为 `bᵢ = min(Dᵢ, floor(αGᵢM))`，默认 α=0.5。H 到期只改变需求和回收优先级，不删除会话。
+IMR 使用同一批成功准入的 query/begin 样本和每租户 LRU 影子栈：`max(0, (实际未命中数 - 基线期望未命中数) / (N + 2))`。GPU 占用、队列等待或最近 IMR 窗口访问的租户参与连续加权参考份额；该份额仅作被动计量，不保留物理槽。
 
-分配顺序：空闲槽 → 陈旧租户的合格 published → 请求方低于保底时，从归一化占用 Mᵢ/wᵢ 最大且让出后仍达保底的租户回收 → 替换请求方自己的空闲状态 → 排队。选定租户后先 clean，再按前台访问 LRU。整数保底为零时，按近期 Sᵢ/wᵢ 从少到多轮换，仍保护让出方底线。Q 默认 2 秒：published 驻留满 Q，且无请求、开放事务或传输引用后才可回收。事务的 published 和 candidate 均固定在 GPU。Q 不保证最大等待时长。
+全局逐出最小保留价值 `w*(1+gain*IMR**power)*exp(-idle/tau)+dirty_penalty*dirty`。idle 只按本槽前台操作结束后的墙钟时间增长；status 和清洗不刷新热度。不再设置整数硬底线、陈旧租户硬回收或最短驻留假锁。请求和开放事务仍固定状态。后台低优先级 CUDA 流将脏状态异步备份至 pinned CPU 内存，按版本、Event 和 TP 共识确认后就地转 clean。
 
-临时槽压力进入 worker 等待队列，调度循环继续执行推理和生命周期操作。CPU 换入按租户执行字节 DRR，配额与 Gᵢ 成正比；驻留期间连续请求复用状态。取消、断连及控制超时撤销等待中的控制票据；传输结果不确定时仍须先恢复租约再重试。status 返回 `tenant_id`、`resident` 和 `mem_fairness`，包含占用、保底、需求、近期槽秒、排队及传输计数。
+所有普通 query（含热命中）、create 和新 begin 进入一个队列，按**等待秒数 / 租户权重降序**排列，同值 FIFO。队首因临时槽压力阻塞时，后续热 query 也等待。已开事务的 commit，以及 publish/abort/fence 和取消操作直接处理；commit 不再申请槽，计算仍交由 SGLang 调度。断连和控制超时按 ticket 取消，结果不确定时先恢复租约。status 返回 IMR、参考份额、占用、排队、清洗和迁移统计；query 结果的 `memt_mem` 记录 worker 入队至 Mem 就绪的分项时间与 TP 数据。旧 alpha/H/Q 字段明确报迁移错误。参数、计时口径与验收见 [实现说明](experiments/mem_interference/README.md)。
 
 CPU 持久状态预算 `max_cpu_state_bytes` 每个 DP rank 默认 `16 × max_sessions_per_rank × 单 session 状态字节数`。有效 CPU 备份可以与 GPU 驻留共存，clean 回收不重复写回；预算紧张时先释放仍驻留 GPU 的冗余备份。已有备份的状态可在 CPU 满载时交换恢复。初始零状态不需要 CPU payload，因此字节预算为 0 时也可重建。published 更新会使旧备份失效，换入失败保留原状态。CPU 后备在服务进程退出时释放。Launcher 按默认值、checkpoint runtime、JSON 覆盖、显式容量参数的顺序合并配置。
 
