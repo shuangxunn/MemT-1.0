@@ -178,6 +178,7 @@ class StatePool:
                 ready = error is not None or task.event is None or task.event.query()
             except Exception as exc:
                 ready, error = True, str(exc)
+                task.error = error
             statuses = self._consensus((ready, error))
             if not all(item[0] for item in statuses):
                 continue

@@ -219,6 +219,40 @@ class CleaningTests(unittest.TestCase):
         self.assertEqual(p.metrics["background_failures"], 1)
         assert_value(self, p, "a", 7)
 
+    def test_local_event_error_survives_waiting_for_peer_completion(self):
+        s, p, _, _ = system()
+        s.create("a")
+        fill(p, "a", 7)
+        p.start_clean("a")
+
+        class Event:
+            calls = 0
+
+            def query(self):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("local event failed once")
+                return True
+
+        polls = 0
+
+        def reconcile(value):
+            nonlocal polls
+            if isinstance(value, tuple):
+                polls += 1
+                return [value, (polls > 1, None)]
+            return [value, value]
+
+        p.cleaning["a"].event = Event()
+        p.reconcile = reconcile
+        p.poll_cleaning()
+        self.assertIn("a", p.cleaning)
+        p.poll_cleaning()
+        self.assertFalse(p.cleaning)
+        self.assertFalse(p.is_clean("a"))
+        self.assertEqual(p.metrics["background_failures"], 1)
+        assert_value(self, p, "a", 7)
+
 
 class AdmissionTests(unittest.TestCase):
     def test_commit_bypasses_blocked_head_and_releases_transaction(self):
