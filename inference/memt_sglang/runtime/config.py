@@ -7,6 +7,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from dataclasses import field as data_field
 
 # Tokenizer -> worker control round trip.
 CONTROL_TIMEOUT_SECONDS = 180
@@ -38,10 +39,47 @@ class RuntimeConfig:
     max_sessions_per_rank: int = 1
     max_inflight_commits_per_rank: int = 1
     min_kv_tokens: int = 1
+    max_cpu_state_bytes: int | None = None
+    tenant_weights: dict[str, float] = data_field(default_factory=dict)
+    fairness_alpha: float = 0.5
+    active_window_seconds: float = 300.0
+    min_residency_seconds: float = 2.0
 
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
+            if field.name == "tenant_weights":
+                if not isinstance(value, dict):
+                    raise ValueError("tenant_weights must be an object")
+                for tenant, weight in value.items():
+                    validate_tenant_id(tenant)
+                    if (
+                        type(weight) not in (int, float)
+                        or not math.isfinite(weight)
+                        or weight <= 0
+                    ):
+                        raise ValueError("Tenant weights must be finite and positive")
+                continue
+            if field.name in {
+                "fairness_alpha",
+                "active_window_seconds",
+                "min_residency_seconds",
+            }:
+                if (
+                    type(value) not in (int, float)
+                    or not math.isfinite(value)
+                    or value <= 0
+                ):
+                    raise ValueError(f"{field.name} must be finite and positive")
+                if field.name == "fairness_alpha" and value > 1:
+                    raise ValueError("fairness_alpha must be at most 1")
+                continue
+            if field.name == "max_cpu_state_bytes":
+                if value is not None and (type(value) is not int or value < 0):
+                    raise ValueError(
+                        "memt_runtime.max_cpu_state_bytes must be a nonnegative integer"
+                    )
+                continue
             if type(value) is not int or value < 1:
                 raise ValueError(
                     f"memt_runtime.{field.name} must be a positive integer"
@@ -61,10 +99,32 @@ class RuntimeConfig:
         if not isinstance(value, Mapping):
             raise ValueError("HF config requires a top-level memt_runtime object")
         expected = {field.name for field in fields(cls)}
-        missing, unknown = expected - value.keys(), value.keys() - expected
+        optional = {
+            "max_cpu_state_bytes",
+            "tenant_weights",
+            "fairness_alpha",
+            "active_window_seconds",
+            "min_residency_seconds",
+        }
+        missing = expected - value.keys() - optional
+        unknown = value.keys() - expected
         if missing or unknown:
             raise ValueError(
                 "Invalid memt_runtime fields: "
                 f"missing={sorted(missing)}, unknown={sorted(unknown, key=str)}"
             )
-        return cls(**value)
+        values = {**value, "max_cpu_state_bytes": value.get("max_cpu_state_bytes")}
+        return cls(**values)
+
+
+def validate_tenant_id(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 128
+        or any(ord(c) < 32 for c in value)
+    ):
+        raise ValueError(
+            "tenant_id must contain 1 to 128 characters without control characters"
+        )
+    return value

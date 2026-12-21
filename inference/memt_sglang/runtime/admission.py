@@ -62,7 +62,7 @@ class MemoryRequestMiddleware:
 
         try:
             if path == "/memt/control":
-                result = await self.service.control(payload)
+                result = await self._connected(self.service.control(payload), receive)
                 return await self._json(send, 200, result)
             rid = payload.get("rid") if isinstance(payload, dict) else None
             request_ids = rid if isinstance(rid, list) else [rid]
@@ -71,7 +71,9 @@ class MemoryRequestMiddleware:
                 raise ValueError("MemT RIDs require /generate")
             if not uses_memory:
                 return await self.app(scope, replay, send)
-            request, internal, state, forwarded = await self.service.prepare(payload)
+            request, internal, state, forwarded = await self._connected(
+                self.service.prepare(payload), receive
+            )
         except (ValueError, SessionError, TimeoutError, OSError) as error:
             return await self._exception(send, error)
 
@@ -132,6 +134,28 @@ class MemoryRequestMiddleware:
             )
         result["meta_info"]["id"] = request.rid
         await self._json(send, status, result)
+
+    @staticmethod
+    async def _connected(operation, receive):
+        """Disconnect during admission cancels its exact worker control ticket."""
+        task = asyncio.create_task(operation)
+
+        async def disconnected():
+            while True:
+                if (await receive())["type"] == "http.disconnect":
+                    return
+
+        watcher = asyncio.create_task(disconnected())
+        try:
+            await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                return task.result()
+            raise asyncio.CancelledError("Client disconnected during MemT admission")
+        finally:
+            watcher.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(watcher, task, return_exceptions=True)
 
     async def _stream(self, scope, receive, send, request, internal, state):
         """Forward real increments, but hold success until worker retirement."""

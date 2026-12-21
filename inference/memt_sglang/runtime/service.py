@@ -25,12 +25,14 @@ from memt_sglang.runtime.config import (
     RETIRE_POLL_SECONDS,
     RETIRE_TIMEOUT_SECONDS,
     RuntimeConfig,
+    validate_tenant_id,
 )
 
 
 @dataclass
 class Session:
     rank: int
+    tenant_id: str = "default"
     token: str | None = None
     expires: float = 0
     busy: bool = False
@@ -55,10 +57,9 @@ class SessionService:
         clock=monotonic,
         native_stream_incremental=None,
     ):
-        config = RuntimeConfig.from_hf_config(identity)
+        RuntimeConfig.from_hf_config(identity)
         self.channel = channel
         self.dp_size = dp_size
-        self.max_sessions = config.max_sessions_per_rank
         self.max_prefill_tokens = identity["max_prefill_tokens"]
         self.chunk_tokens = identity["chunk_tokens"]
         self.sessions = {}
@@ -220,6 +221,11 @@ class SessionService:
             state.busy = False
 
     async def _create(self, payload, session):
+        # Registration is synchronous up to _call, so other coroutines see the
+        # reservation before we await. Do not hold a global lock while queued.
+        return await self._create_locked(payload, session)
+
+    async def _create_locked(self, payload, session):
         if session in self.sessions:
             raise SessionError("Session already exists")
         source = payload.get("source")
@@ -228,49 +234,60 @@ class SessionService:
         source_state = (
             self._owned(source, payload.get("source_lease")) if source else None
         )
+        tenant = validate_tenant_id(
+            payload.get(
+                "tenant_id", source_state.tenant_id if source_state else "default"
+            )
+        )
+        if source_state and tenant != source_state.tenant_id:
+            raise SessionError("Clones must inherit the source tenant")
         counts = [
             sum(session_state.rank == rank for session_state in self.sessions.values())
             for rank in range(self.dp_size)
         ]
-        candidates = [
-            rank for rank, count in enumerate(counts) if count < self.max_sessions
-        ]
+        candidates = sorted(range(self.dp_size), key=lambda rank: (counts[rank], rank))
         if source_state:
-            candidates = (
-                [source_state.rank]
-                if counts[source_state.rank] < self.max_sessions
-                else []
-            )
-        if not candidates:
-            raise CapacityError("Session capacity exhausted")
+            candidates = [source_state.rank]
         retain_kv = payload.get("retain_kv", False)
         validate_boolean(retain_kv, "retain_kv")
         memory_read = payload.get("memory_read", True)
         validate_boolean(memory_read, "memory_read")
-        state = Session(
-            min(candidates, key=lambda rank: (counts[rank], rank)),
-            busy=True,
-            retain_kv=retain_kv,
-            memory_read=memory_read,
-        )
-        self.sessions[session] = state
         if source_state:
             source_state.busy = True
+        capacity_error = CapacityError("Session capacity exhausted")
         try:
-            result = await self._call(
-                state,
-                "create",
-                session,
-                source=source,
-                retain_kv=retain_kv,
-                memory_read=memory_read,
-            )
-            return {"session": session, "epoch": self.epoch, **result}
-        except (SessionError, ValueError):
-            del self.sessions[session]
-            raise
+            for rank in candidates:
+                state = Session(
+                    rank,
+                    tenant_id=tenant,
+                    busy=True,
+                    retain_kv=retain_kv,
+                    memory_read=memory_read,
+                )
+                self.sessions[session] = state
+                try:
+                    result = await self._call(
+                        state,
+                        "create",
+                        session,
+                        source=source,
+                        retain_kv=retain_kv,
+                        memory_read=memory_read,
+                        tenant_id=tenant,
+                    )
+                    return {"session": session, "epoch": self.epoch, **result}
+                except CapacityError as error:
+                    self.sessions.pop(session, None)
+                    capacity_error = error
+                    if source_state:
+                        raise
+                except (SessionError, ValueError):
+                    self.sessions.pop(session, None)
+                    raise
+                finally:
+                    state.busy = False
+            raise capacity_error
         finally:
-            state.busy = False
             if source_state:
                 source_state.busy = False
 
@@ -278,6 +295,7 @@ class SessionService:
         return {
             "session": session,
             "epoch": self.epoch,
+            "tenant_id": state.tenant_id,
             "busy": state.busy,
             "uncertain": state.uncertain,
             "memory_read": state.memory_read,

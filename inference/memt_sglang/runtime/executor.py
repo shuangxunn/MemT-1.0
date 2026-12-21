@@ -18,11 +18,11 @@ def _metadata_stream(device):
 
 
 class MemoryRuntime:
-    def __init__(self, pool: StatePool):
+    def __init__(self, pool: StatePool, config=None):
         self.pool = pool
         self.plan: StepPlan | None = None
         self._layers: set[int] = set()
-        self.worker_sessions = WorkerSessions(pool)
+        self.worker_sessions = WorkerSessions(pool, config)
         self.kv_sessions = set()
         self.metadata_cache = enabled("METADATA_CACHE")
         self.slot_read = enabled("SLOT_READ")

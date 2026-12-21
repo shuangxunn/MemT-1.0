@@ -113,6 +113,7 @@ The launcher identifies the model (Nano, Flash or Pro) from the top-level `model
 | `--max-sessions-per-rank` | Override `memt_runtime.max_sessions_per_rank`. |
 | `--max-inflight-commits-per-rank` | Override `memt_runtime.max_inflight_commits_per_rank`. |
 | `--min-kv-tokens` | Override `memt_runtime.min_kv_tokens`. |
+| `--max-cpu-state-bytes` | Override the per-rank CPU backing limit for evicted MemT states. |
 | `--json-model-override-args` | Accepts only `{"memt_runtime": {...}}`; model structure comes from `config.json`. |
 | `--state-directory` | Server-owned snapshot directory; required for export/import. |
 | `--deterministic-communication` | Select fixed collective settings for reproducibility experiments; this does not guarantee whole-model determinism. |
@@ -496,7 +497,7 @@ MemT middleware errors use `{"error": {"type": "invalid_memory_request", "messag
 | --- | --- |
 | 400 | Invalid request parameters. |
 | 409 | Session conflict, such as an invalid lease, busy session or epoch mismatch. |
-| 429 | Session or concurrent-commit capacity exhausted. |
+| 429 | Persistent CPU backing capacity exhausted. Transient GPU/commit pressure waits in the Mem admission queue; a control timeout returns 503. |
 | 502 | Native generation returned an incomplete or invalid success response. |
 | 503 | Worker communication failed or acknowledgement timed out; the affected session may be uncertain. |
 
@@ -514,7 +515,17 @@ The checkpoint's `config.json` identifies the model:
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
 | MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
 
-The optional top-level `memt_runtime` contains only `max_sessions_per_rank`, `max_inflight_commits_per_rank` and `min_kv_tokens`, all positive integers. The launcher merges defaults, checkpoint values, JSON runtime overrides and explicit capacity arguments in that order. Without overrides, each field defaults to 1; the supplied scripts set the deployment values shown above.
+The optional top-level `memt_runtime` configures the shared Mem pool and tenant policy. Each DP compute group owns `M = max_sessions_per_rank + max_inflight_commits_per_rank` physical slots; TP replicas count once. Published sessions may use all free slots, while the commit setting also limits simultaneous open transactions. Both published and candidate slots count toward tenant occupancy. A new transaction preflights its complete working set; these capacity settings do not reserve an always-available candidate slot.
+
+Create sessions with `NativeClient.create_session("s1", tenant_id="alice")` or `MemTSession(..., tenant_id="alice")`. Calls without a tenant use `default`; clones inherit their source tenant. Tenant weights are server-owned, default to 1, and cannot change within a running server. Supply policy through `--json-model-override-args '{"memt_runtime":{"tenant_weights":{"alice":2,"bob":1},"fairness_alpha":0.5,"active_window_seconds":300,"min_residency_seconds":2}}'`.
+
+The active window H is 300 seconds by default. Recent foreground session accesses, pending requests and open transaction work determine demand; status/inspect calls and internal polling do not renew activity or LRU order. Per-tenant demand counts distinct recent or outstanding sessions plus open or pending candidates. The integer guarantee is `min(D_i, floor(alpha * G_i * M))`, with `G_i = w_i / sum(active weights)` and default alpha 0.5. H expiry changes demand and reclamation eligibility; it does not delete a session.
+
+Admission uses free slots first, then eligible stale-tenant states. Below its guarantee, a requester may reclaim from the eligible tenant with greatest occupancy/weight, provided the donor stays at its guarantee. Otherwise it replaces an idle session of its own tenant or waits. Within the chosen tenant, clean states precede dirty states, then foreground LRU. In the zero-guarantee case, least recent normalized slot-time determines rotation, while donor floors still apply. Q defaults to 2 seconds: published states must have resided at least Q and have no request, transaction or transfer reference before reclamation. Open transaction states stay pinned. Q is not a maximum waiting-time guarantee.
+
+Transient pressure waits in a worker queue while forwards and lifecycle operations continue. CPU-to-GPU restores use tenant byte DRR with quanta proportional to G_i; resident requests reuse their state. Cancellation, disconnect and control timeout remove pending control tickets. Transport loss remains uncertain: recover the lease before retrying. `status` includes `tenant_id`, `resident` and `mem_fairness` (occupancy, guarantee, demand, recent slot-seconds, queue and transfer counters).
+
+The CPU payload budget `max_cpu_state_bytes` defaults to `16 * max_sessions_per_rank * state_bytes_per_session` per DP rank. Current-version backups may coexist with GPU residency and permit clean eviction without writeback; redundant resident backups are reclaimed before rejecting a dirty spill. Existing backed states can swap at a full CPU budget. Zero states can be reconstructed without a payload, including when the byte budget is zero. Dirty published updates invalidate old backing, and failed uploads retain the old state. CPU backing is process-local and ends when the server exits. The launcher merges defaults, checkpoint runtime config, JSON overrides and explicit capacity flags in that order.
 
 Weights must be unquantized BF16 safetensors. The server uses its installed configuration and model classes without executing checkpoint Python model code.
 

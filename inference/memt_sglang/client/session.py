@@ -32,6 +32,7 @@ class MemTSession:
         parser,
         *,
         session=None,
+        tenant_id=None,
         system_prompt=None,
         tools=None,
         state=None,
@@ -64,7 +65,10 @@ class MemTSession:
                 "Client HF model/tokenizer identity differs from the server"
             )
         self.id = client.create_session(
-            session, memory_read=True, epoch=self.capabilities["epoch"]
+            session,
+            tenant_id=tenant_id,
+            memory_read=True,
+            epoch=self.capabilities["epoch"],
         )
         self._turns, self.responses = [], []
         self._lock = threading.RLock()

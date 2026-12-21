@@ -109,6 +109,7 @@ Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash
 | `--max-sessions-per-rank` | 覆盖 `memt_runtime.max_sessions_per_rank`。 |
 | `--max-inflight-commits-per-rank` | 覆盖 `memt_runtime.max_inflight_commits_per_rank`。 |
 | `--min-kv-tokens` | 覆盖 `memt_runtime.min_kv_tokens`。 |
+| `--max-cpu-state-bytes` | 覆盖每个 rank 的 MemT CPU 后备字节上限。 |
 | `--json-model-override-args` | 只接受 `{"memt_runtime": {...}}`；模型结构来自 `config.json`。 |
 | `--state-directory` | 服务端快照目录；导出／导入快照时必须配置。 |
 | `--deterministic-communication` | 为可复现实验选择固定的集合通信设置；不保证整个模型的确定性。 |
@@ -487,7 +488,7 @@ MemT 中间件错误格式为 `{"error": {"type": "invalid_memory_request", "mes
 | --- | --- |
 | 400 | 请求参数错误。 |
 | 409 | 会话状态冲突，例如租约无效、会话忙或 epoch 不匹配。 |
-| 429 | 会话数或并发提交数达到上限。 |
+| 429 | CPU 持久后备容量耗尽。临时 GPU/事务压力先排队，控制超时返回 503。 |
 | 502 | 原生生成返回了不完整或无效的成功响应。 |
 | 503 | Worker 通信失败或确认超时；相关会话可能进入 uncertain 状态。 |
 
@@ -505,7 +506,21 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
 | MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
 
-顶层可选的 `memt_runtime` 只包含 `max_sessions_per_rank`、`max_inflight_commits_per_rank` 和 `min_kv_tokens`，均为正整数。Launcher 按默认值、checkpoint 配置、JSON runtime 覆盖、显式容量参数的顺序合并配置。未覆盖时每个字段默认为 1；启动脚本使用前文表格中的部署值。
+顶层可选的 `memt_runtime` 配置共享 Mem 槽池和租户策略。每个 DP 计算组的总槽数为 `M = max_sessions_per_rank + max_inflight_commits_per_rank`，TP 副本只计一份。published 可以使用所有空闲槽；commit 参数同时限制开放事务的并发数。published 和 candidate 均计入租户占用。开始事务前检查完整工作集，这些参数不保证始终留有可用 candidate 槽。
+
+使用 `NativeClient.create_session("s1", tenant_id="alice")` 或 `MemTSession(..., tenant_id="alice")` 指定租户。旧调用归入 `default`，克隆继承源 session 的租户。权重由服务端配置，未配置时为 1，运行期间不动态修改。启动覆盖示例：
+
+```sh
+--json-model-override-args '{"memt_runtime":{"tenant_weights":{"alice":2,"bob":1},"fairness_alpha":0.5,"active_window_seconds":300,"min_residency_seconds":2}}'
+```
+
+H 是活跃窗口，默认 300 秒。按近期前台访问、排队请求和开放事务的需求计量，status/inspect 和内部轮询不刷新活跃时间或 LRU。需求 Dᵢ 是近期或尚未完成访问的不同 session 数，加已打开或等待创建的 candidate 数。加权份额为 `Gᵢ = wᵢ / Σ活跃租户权重`，整数保底为 `bᵢ = min(Dᵢ, floor(αGᵢM))`，默认 α=0.5。H 到期只改变需求和回收优先级，不删除会话。
+
+分配顺序：空闲槽 → 陈旧租户的合格 published → 请求方低于保底时，从归一化占用 Mᵢ/wᵢ 最大且让出后仍达保底的租户回收 → 替换请求方自己的空闲状态 → 排队。选定租户后先 clean，再按前台访问 LRU。整数保底为零时，按近期 Sᵢ/wᵢ 从少到多轮换，仍保护让出方底线。Q 默认 2 秒：published 驻留满 Q，且无请求、开放事务或传输引用后才可回收。事务的 published 和 candidate 均固定在 GPU。Q 不保证最大等待时长。
+
+临时槽压力进入 worker 等待队列，调度循环继续执行推理和生命周期操作。CPU 换入按租户执行字节 DRR，配额与 Gᵢ 成正比；驻留期间连续请求复用状态。取消、断连及控制超时撤销等待中的控制票据；传输结果不确定时仍须先恢复租约再重试。status 返回 `tenant_id`、`resident` 和 `mem_fairness`，包含占用、保底、需求、近期槽秒、排队及传输计数。
+
+CPU 持久状态预算 `max_cpu_state_bytes` 每个 DP rank 默认 `16 × max_sessions_per_rank × 单 session 状态字节数`。有效 CPU 备份可以与 GPU 驻留共存，clean 回收不重复写回；预算紧张时先释放仍驻留 GPU 的冗余备份。已有备份的状态可在 CPU 满载时交换恢复。初始零状态不需要 CPU payload，因此字节预算为 0 时也可重建。published 更新会使旧备份失效，换入失败保留原状态。CPU 后备在服务进程退出时释放。Launcher 按默认值、checkpoint runtime、JSON 覆盖、显式容量参数的顺序合并配置。
 
 权重必须是未量化的 BF16 safetensors。服务端使用已安装的配置类和模型类，不执行 checkpoint 中的 Python 模型代码。
 

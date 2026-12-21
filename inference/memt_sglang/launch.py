@@ -130,6 +130,7 @@ def prepare(argv):
         "max-sessions-per-rank",
         "max-inflight-commits-per-rank",
         "min-kv-tokens",
+        "max-cpu-state-bytes",
     ):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--json-model-override-args", default="{}")
@@ -166,6 +167,7 @@ def prepare(argv):
             "max_sessions_per_rank",
             "max_inflight_commits_per_rank",
             "min_kv_tokens",
+            "max_cpu_state_bytes",
         )
     }
     runtime = validate_runtime_config(
