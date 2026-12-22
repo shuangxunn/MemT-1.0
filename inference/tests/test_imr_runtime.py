@@ -134,6 +134,86 @@ class StorageTests(unittest.TestCase):
         assert_value(self, p, "clone", 9)
 
 
+class SharedTransactionCapacityTests(unittest.TestCase):
+    def test_shared_slots_allow_more_transactions_than_legacy_commit_setting(self):
+        for published, commits in ((5, 1), (4, 2)):
+            with self.subTest(published=published, commits=commits):
+                s, p, _, q = system(published=published, commits=commits)
+                for i, name in enumerate(("a", "b", "c"), 1):
+                    s.create(name, tenant_id=name)
+                    fill(p, name, i)
+                    q.enqueue(
+                        None,
+                        dict(id=name, action="begin", session=name, transaction=name),
+                    )
+                    replies = q.drain(lambda env: execute_control(q.scheduler, env))
+                    self.assertEqual(len(replies), 1)
+                    self.assertTrue(replies[0][1]["ok"], replies)
+                self.assertEqual(p.capacity, 6)
+                self.assertEqual(len(s.transactions), 3)
+                self.assertGreater(len(s.transactions), commits)
+                self.assertFalse(q.pending)
+                self.assertEqual(p.free_slots, 0)
+                self.assertEqual(s.fairness.counts(), {"a": 2, "b": 2, "c": 2})
+                all_slots = [
+                    *p.sessions.values(),
+                    *(tx.slot for tx in s.transactions.values()),
+                ]
+                self.assertEqual(len(set(all_slots)), 6)
+
+                for i, name in enumerate(("a", "b", "c"), 1):
+                    rid = MemoryRequest(name, "commit", name, length=1).rid
+                    s.prepare(rid, transaction=name)
+                    for tensor in p.storage.values():
+                        self.assertTrue(
+                            torch.equal(
+                                tensor[s.transactions[name].slot],
+                                torch.full_like(tensor[0], i),
+                            )
+                        )
+                        tensor[s.transactions[name].slot].fill_(i + 10)
+                    s.advance(rid, 1)
+                    s.fence(name, rid)
+                s.publish("a", "a")
+                s.abort("b", "b")
+                s.publish("c", "c")
+                self.assertFalse(s.transactions)
+                self.assertEqual(p.free_slots, 3)
+                for name, expected in (("a", 11), ("b", 2), ("c", 13)):
+                    assert_value(self, p, name, expected)
+
+    def test_full_pool_queues_cold_begin_then_release_restores_complete_working_set(
+        self,
+    ):
+        s, p, _, q = system(published=3, commits=1)
+        for i, name in enumerate(("a", "b", "c"), 1):
+            s.create(name, tenant_id=name)
+            fill(p, name, i)
+        s.begin("a", "a")
+        s.begin("b", "b")
+        self.assertEqual(len(s.transactions), 2)
+        self.assertNotIn("c", p.sessions)
+        assert_value(self, p, "c", 3)
+        before = dict(p.sessions)
+        q.enqueue(None, dict(id="cold", action="begin", session="c", transaction="c"))
+        replies = q.drain(lambda env: execute_control(q.scheduler, env))
+        self.assertFalse(replies)
+        self.assertIn("cold", q.pending)
+        self.assertIn("slots_locked", q.pending["cold"]["blocked_reason"])
+        self.assertEqual(p.sessions, before)
+        self.assertNotIn("c", s.transactions)
+        self.assertEqual(s.fairness.summary("c")["samples"], 0)
+        s.abort("a", "a")
+        replies = q.drain(lambda env: execute_control(q.scheduler, env))
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0][1]["ok"], replies)
+        self.assertFalse(q.pending)
+        self.assertEqual(set(s.transactions), {"b", "c"})
+        self.assertEqual(p.free_slots, 0)
+        self.assertEqual(s.fairness.summary("c")["samples"], 1)
+        assert_value(self, p, "c", 3)
+
+
 class CleaningTests(unittest.TestCase):
     def test_preclean_retains_gpu_then_clean_eviction_has_no_second_copy(self):
         s, p, _, _ = system()

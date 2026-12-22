@@ -122,7 +122,7 @@ Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash
 | --- | --- |
 | `--model-path` | 必填，本地 HF checkpoint 目录。 |
 | `--max-sessions-per-rank` | 覆盖 `memt_runtime.max_sessions_per_rank`。 |
-| `--max-inflight-commits-per-rank` | 覆盖 `memt_runtime.max_inflight_commits_per_rank`。 |
+| `--max-inflight-commits-per-rank` | 兼容旧配置的共享槽容量组成项，不限制开放事务数量。 |
 | `--min-kv-tokens` | 覆盖 `memt_runtime.min_kv_tokens`。 |
 | `--max-cpu-state-bytes` | 覆盖每个 rank 的 MemT CPU 后备字节上限。 |
 | `--json-model-override-args` | 只接受 `{"memt_runtime": {...}}`；模型结构来自 `config.json`。 |
@@ -521,7 +521,7 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
 | MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
 
-顶层可选的 `memt_runtime` 配置共享 Mem 槽池和租户策略。每个 DP 计算组的总槽数为 `M = max_sessions_per_rank + max_inflight_commits_per_rank`，TP 副本只计一份。published 可以使用所有空闲槽；commit 参数同时限制开放事务的并发数。published 和 candidate 均计入租户占用。开始事务前检查完整工作集，这些参数不保证始终留有可用 candidate 槽。
+顶层可选的 `memt_runtime` 配置共享 Mem 槽池和租户策略。每个 DP 计算组的总槽数为 `M = max_sessions_per_rank + max_inflight_commits_per_rank`，TP 副本只计一份。这两个旧容量字段共同决定一个共享槽池，不再单独限制开放事务数量，也不预留 candidate 专用槽。published 和 candidate 均计入租户占用。开始事务前检查完整工作集，只要可用的未锁定槽足够，开放事务数可以超过旧 commit 参数的值。
 
 使用 `NativeClient.create_session("s1", tenant_id="alice")` 或 `MemTSession(..., tenant_id="alice")` 指定租户。旧调用归入 `default`，克隆继承源 session 的租户。权重由服务端配置，未配置时为 1，运行期间不动态修改。启动覆盖示例：
 

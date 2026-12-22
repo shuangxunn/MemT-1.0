@@ -126,7 +126,7 @@ The launcher identifies the model (Nano, Flash or Pro) from the top-level `model
 | --- | --- |
 | `--model-path` | Required local HF checkpoint directory. |
 | `--max-sessions-per-rank` | Override `memt_runtime.max_sessions_per_rank`. |
-| `--max-inflight-commits-per-rank` | Override `memt_runtime.max_inflight_commits_per_rank`. |
+| `--max-inflight-commits-per-rank` | Legacy field contributing to shared pool capacity; does not limit open transaction count. |
 | `--min-kv-tokens` | Override `memt_runtime.min_kv_tokens`. |
 | `--max-cpu-state-bytes` | Override the per-rank CPU backing limit for evicted MemT states. |
 | `--json-model-override-args` | Accepts only `{"memt_runtime": {...}}`; model structure comes from `config.json`. |
@@ -530,7 +530,7 @@ The checkpoint's `config.json` identifies the model:
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
 | MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
 
-The optional top-level `memt_runtime` configures the shared Mem pool and tenant policy. Each DP compute group owns `M = max_sessions_per_rank + max_inflight_commits_per_rank` physical slots; TP replicas count once. Published sessions may use all free slots, while the commit setting also limits simultaneous open transactions. Both published and candidate slots count toward tenant occupancy. A new transaction preflights its complete working set; these capacity settings do not reserve an always-available candidate slot.
+The optional top-level `memt_runtime` configures the shared Mem pool and tenant policy. Each DP compute group owns `M = max_sessions_per_rank + max_inflight_commits_per_rank` physical slots; TP replicas count once. These legacy capacity fields size one shared pool, without a separate open-transaction limit or reserved candidate slots. Both published and candidate slots count toward tenant occupancy. A new transaction preflights its complete working set; it may exceed the legacy commit setting whenever sufficient unpinned slots are available.
 
 Create sessions with `NativeClient.create_session("s1", tenant_id="alice")` or `MemTSession(..., tenant_id="alice")`. Calls without a tenant use `default`; clones inherit their source tenant. Tenant weights are server-owned, default to 1, and cannot change within a running server. Supply policy through `--json-model-override-args '{"memt_runtime":{"tenant_weights":{"alice":2,"bob":1},"age_tau_seconds":60,"imr_window_seconds":120,"imr_gain":4}}'`.
 

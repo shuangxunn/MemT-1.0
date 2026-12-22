@@ -58,14 +58,13 @@ class StatePool:
             raise ValueError("Session and commit capacities must be positive integers")
         self.session_bytes = state_bytes_per_session(layer_shapes)
         self.max_sessions = max_sessions_per_rank
-        self.max_commits = max_inflight_commits_per_rank
         if max_cpu_state_bytes is None:
             max_cpu_state_bytes = 16 * self.max_sessions * self.session_bytes
         if type(max_cpu_state_bytes) is not int or max_cpu_state_bytes < 0:
             raise ValueError("CPU state capacity must be a nonnegative integer")
         self.max_cpu_state_bytes = max_cpu_state_bytes
-        # One published slot per session and one candidate slot per transaction.
-        count = self.max_sessions + self.max_commits
+        # Legacy capacity fields size one shared pool; neither limits transaction count.
+        count = self.max_sessions + max_inflight_commits_per_rank
         self.capacity = count
         self.storage = {
             layer: torch.zeros((count, *shape), dtype=torch.float32, device=device)

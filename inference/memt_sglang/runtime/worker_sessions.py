@@ -17,7 +17,7 @@ from memt_sglang.protocol import (
     UnknownSessionError,
 )
 from memt_sglang.runtime.config import MAX_TRANSACTION_RECEIPTS, validate_tenant_id
-from memt_sglang.runtime.fairness import MemFairness, SlotWait
+from memt_sglang.runtime.fairness import MemFairness
 
 
 @dataclass
@@ -142,8 +142,6 @@ class WorkerSessions:
             if self.transactions[session].id == transaction:
                 return
             raise SessionError("Session already has a transaction")
-        if len(self.transactions) >= self.pool.max_commits:
-            raise SlotWait("Transaction capacity exhausted; waiting")
         sample = self.fairness.preview_access(session)
         needed = 1 + int(session not in self.pool.sessions)
         self.fairness.pending["direct-begin"] = (self.tenants[session], session, True)

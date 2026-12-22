@@ -37,6 +37,7 @@ def control_timeout_seconds():
 @dataclass(frozen=True)
 class RuntimeConfig:
     max_sessions_per_rank: int = 1
+    # Legacy capacity summand; not a limit on simultaneous open transactions.
     max_inflight_commits_per_rank: int = 1
     min_kv_tokens: int = 1
     max_cpu_state_bytes: int | None = None

@@ -258,7 +258,7 @@ def run_server(args, tp, root):
         progress("state_round_trip_passed")
 
         # Three slots: an established transaction pins two; hot owns the third.
-        # A new cold begin waits on max_commits and blocks a later hot query.
+        # A cold begin needs two slots, so it waits and blocks a later hot query.
         for name, tenant in (("cold", "C"), ("pinned", "A"), ("hot", "B")):
             client.create_session(name, tenant_id=tenant)
         pinned_lease = client.control("pinned", "acquire", ttl=180)["lease"]

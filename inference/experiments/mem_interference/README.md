@@ -11,7 +11,7 @@
 - 全局按 `w*(1+gain*IMR**power)*exp(-idle/tau)+dirty_penalty*dirty` 逐出最低值，锁定 published/candidate 不可回收；同分按归一化占用、更早空闲、session ID 决胜。仅前台生命周期刷新 idle，status 和清洗不刷新。
 - 单队列按 **等待秒数 / 租户权重降序**，同值 FIFO。较大权重在此队列公式中会降低同等等待时间请求的优先级；逐出评分中的较大权重仍增加保留价值。这是用户选定的两种权重用法。
 - 热 query 也排队，队首 SlotWait 阻塞后续普通请求。已开事务的 commit 和重复 begin 不再次申请槽；commit、publish、abort、fence 及取消直接处理，不受队首阻塞。
-- begin 原子预检 published+candidate 的完整工作集。新事务只在 begin 竞争槽；事务结束后保留一个 published，多占用的槽释放。
+- begin 原子预检 published+candidate 的完整工作集，不再检查单独的开放事务数量上限。新事务只在 begin 竞争共享槽；事务结束后保留一个 published，多占用的槽释放。
 - 低优先级 clean_stream 向 pinned CPU 缓冲异步 D2H，就地保留 GPU 状态。完成 Event、slot、version 与 TP 共识确认后才能标 clean。前台回收等待已有复制，不重复 D2H。
 - CPU 后备容量包含后台清洗预留；满额前台交换允许一份有界临时 victim 状态，单独报告峰值。CPU 备份保存在进程内，不承诺服务重启后恢复。
 
@@ -29,7 +29,7 @@
 | dirty_penalty | 0.25 |
 | max_inflight_cleans | 1，设 0 可关闭后台清洗 |
 
-不再接受 fairness_alpha、active_window_seconds、min_residency_seconds。原容量字段继续有效；实际共享槽总数为 `max_sessions_per_rank + max_inflight_commits_per_rank`，逻辑会话可超额订阅。CPU 后备默认 `16 * max_sessions_per_rank * state_bytes_per_session`，可显式覆盖。
+不再接受 fairness_alpha、active_window_seconds、min_residency_seconds。原容量字段继续有效；实际共享槽总数为 `max_sessions_per_rank + max_inflight_commits_per_rank`，逻辑会话可超额订阅。`max_inflight_commits_per_rank` 仅保留为兼容旧配置的容量组成项，不再限制开放事务数量。例如配置 5+1 共 6 槽时，可以同时开启 3 个各占 2 槽的事务；槽不足或被锁定时才等待。CPU 后备默认 `16 * max_sessions_per_rank * state_bytes_per_session`，可显式覆盖。
 
 status 返回策略版本、逐租户 IMR/样本/参考份额/占用、队列及阻塞原因、清洗状态和迁移统计。query 结果新增 `memt_mem`，包含本次准入计时和 TP 各 rank 数据；已开事务 commit 的该字段为空对象，表示未再次排 Mem 队列。
 
