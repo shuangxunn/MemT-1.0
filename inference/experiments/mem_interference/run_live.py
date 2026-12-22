@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -57,6 +58,35 @@ def tensor_digest(filename):
     return digest.hexdigest()
 
 
+def stop_owned_server(server):
+    """Retire descendants even when the server leader already failed."""
+
+    def group_exists():
+        try:
+            os.killpg(server.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    if group_exists():
+        try:
+            os.killpg(server.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        server.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        server.wait(timeout=20)
+    deadline = time.monotonic() + 5
+    while group_exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return not group_exists()
+
+
 def run_server(args, tp, root):
     run = root / f"tp{tp}"
     state_dir = run / "state"
@@ -101,7 +131,7 @@ def run_server(args, tp, root):
         "--max-prefill-tokens",
         "4096",
         "--mem-fraction-static",
-        "0.60",
+        "0.80" if tp == 1 else "0.60",
         "--dtype",
         "bfloat16",
         "--attention-backend",
@@ -319,22 +349,11 @@ def run_server(args, tp, root):
         progress("failed")
         print(info["error"], flush=True)
     finally:
-        if server.poll() is None:
-            os.killpg(server.pid, signal.SIGTERM)
-            try:
-                server.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(server.pid, signal.SIGKILL)
-                server.wait(timeout=20)
+        group_gone = stop_owned_server(server)
         executor.shutdown(wait=True, cancel_futures=True)
         log.close()
         info["server_exit_code"] = server.returncode
-        try:
-            os.killpg(server.pid, 0)
-        except ProcessLookupError:
-            info["owned_process_group_gone"] = True
-        else:
-            info["owned_process_group_gone"] = False
+        info["owned_process_group_gone"] = group_gone
         with socket.socket() as check:
             info["port_closed"] = check.connect_ex(("127.0.0.1", port)) != 0
         info["elapsed_seconds"] = time.monotonic() - started
@@ -356,6 +375,9 @@ def main():
     stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d-%H%M%S")
     root = OUT / stamp
     root.mkdir(parents=True)
+    source = OUT / "source_sync.json"
+    if source.exists():
+        shutil.copy2(source, root / "source_sync.json")
     summary = {"run": str(root), "ok": False, "runs": []}
     env = {
         **os.environ,
