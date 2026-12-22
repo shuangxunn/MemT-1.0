@@ -2,6 +2,8 @@
 
 代码基于官方 `main` 的 `8581cb1`（2026-12-21），分支为 `feature/imr-fairness`。旧实现完整保留在 `snapshot/current-code-20261221`。
 
+2026-12-22 已完成 48 项 CPU 回归、3 项真实 CUDA 测试，以及 Nano TP1/TP2 的真实 HTTP 功能验收，见 [验收记录](ACCEPTANCE.md)。TP1 使用 `mem_fraction_static=0.80`，TP2 使用 0.60，以分别满足权重加载后的 Mem/KV 预算。
+
 ## 已确定的行为
 
 - query 和新 begin 各在成功准入时记录一次访问。actual 与 shadow 使用同一批样本；IMR 为 `max(0, (actual_misses - base_expected_misses) / (N + 2))`。首次影子访问是 compulsory miss；create、commit、publish、fence、status 不产生 IMR 样本。失败尝试与重复 begin 不推进栈。
