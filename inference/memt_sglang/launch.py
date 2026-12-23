@@ -137,6 +137,11 @@ def prepare(argv):
     parser.add_argument("--config", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
+        "--enable-radix-cache",
+        action="store_true",
+        help="Experimental opt-in; cache reuse must be isolated to one immutable Mem session",
+    )
+    parser.add_argument(
         "--control-timeout-seconds",
         type=float,
         help="Tokenizer/worker control timeout (default 180 seconds)",
@@ -189,7 +194,7 @@ def prepare(argv):
         "127.0.0.1",
         "--chunked-prefill-size",
         "-1",
-        "--disable-radix-cache",
+        *([] if options.enable_radix_cache else ["--disable-radix-cache"]),
         *([] if any(overlap_phases()) else ["--disable-overlap-schedule"]),
         "--cuda-graph-config",
         json.dumps(graph),
@@ -248,6 +253,9 @@ def prepare(argv):
         )
         or any(overlap_phases())
         else "eager",
+        "radix_cache": "enabled_experimental"
+        if options.enable_radix_cache
+        else "disabled",
     }
     if options.flash_prefill_intent is not None:
         intent = options.flash_prefill_intent
@@ -528,6 +536,7 @@ def main(argv=None):
         runtime=identity["memt_runtime"],
         config_file=options.config,
         deterministic_communication=options.deterministic_communication,
+        allow_radix_cache=options.enable_radix_cache,
     )
     identity = resolve_flash_prefill(options, args, identity)
     from memt_sglang.runtime.features import validate_numerics_tier

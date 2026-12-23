@@ -107,6 +107,15 @@ def validate_runtime_config(config, override, capacity_overrides):
     return asdict(RuntimeConfig.from_hf_config({"memt_runtime": runtime}))
 
 
+def validate_required_server_values(args, *, allow_radix_cache=False):
+    """Keep defaults strict; permit only an explicit same-state cache experiment."""
+    for name, expected in REQUIRED_SERVER_VALUES.items():
+        if name == "disable_radix_cache" and allow_radix_cache:
+            expected = False
+        if getattr(args, name) != expected:
+            raise ValueError(f"MemT requires {name}={expected!r}")
+
+
 def _validate_query_coalescing_layout(args, model):
     """Coalescing layouts: hard limits plus the validated Flash MoE split.
 
@@ -158,6 +167,7 @@ def validate_server_args(
     runtime,
     config_file=None,
     deterministic_communication=False,
+    allow_radix_cache=False,
     environment=None,
 ):
     """Validate all policy-relevant arguments once, before server construction."""
@@ -181,9 +191,7 @@ def validate_server_args(
             raise ValueError(
                 "Query coalescing cannot be combined with native prefill delay"
             )
-    for name, expected in REQUIRED_SERVER_VALUES.items():
-        if getattr(args, name) != expected:
-            raise ValueError(f"MemT requires {name}={expected!r}")
+    validate_required_server_values(args, allow_radix_cache=allow_radix_cache)
     for name, supported in SUPPORTED_SERVER_VALUES.items():
         if getattr(args, name) not in supported:
             raise ValueError(f"MemT requires {name} in {supported!r}")

@@ -5,7 +5,12 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from memt_sglang.validation import _validate_rocm_shared_experts, validate_server_args
+from memt_sglang.validation import (
+    REQUIRED_SERVER_VALUES,
+    _validate_rocm_shared_experts,
+    validate_required_server_values,
+    validate_server_args,
+)
 
 ROCM = "7.2.0"
 FLAG = "--disable-shared-experts-fusion"
@@ -48,6 +53,22 @@ class RocmSharedExpertTests(unittest.TestCase):
                 model_path="/unused",
                 runtime={},
             )
+
+
+class RadixCacheOptInTests(unittest.TestCase):
+    def args(self, disabled):
+        values = {**REQUIRED_SERVER_VALUES, "disable_radix_cache": disabled}
+        return SimpleNamespace(**values)
+
+    def test_default_memt_configuration_still_requires_disabled_cache(self):
+        validate_required_server_values(self.args(True))
+        with self.assertRaisesRegex(ValueError, "disable_radix_cache=True"):
+            validate_required_server_values(self.args(False))
+
+    def test_experiment_opt_in_accepts_only_enabled_radix_cache(self):
+        validate_required_server_values(self.args(False), allow_radix_cache=True)
+        with self.assertRaisesRegex(ValueError, "disable_radix_cache=False"):
+            validate_required_server_values(self.args(True), allow_radix_cache=True)
 
 
 if __name__ == "__main__":

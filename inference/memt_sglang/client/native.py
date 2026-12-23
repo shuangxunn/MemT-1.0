@@ -133,6 +133,7 @@ class NativeClient:
         source_lease=None,
         tenant_id=None,
         memory_read=None,
+        retain_kv=None,
         epoch=None,
     ):
         session = session or uuid4().hex
@@ -141,6 +142,8 @@ class NativeClient:
             args["tenant_id"] = tenant_id
         if memory_read is not None:
             args["memory_read"] = memory_read
+        if retain_kv is not None:
+            args["retain_kv"] = retain_kv
         if epoch is not None:
             args["epoch"] = epoch
         result = self.control(session, "create", **args)
